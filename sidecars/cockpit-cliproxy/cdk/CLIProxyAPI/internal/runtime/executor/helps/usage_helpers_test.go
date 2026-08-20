@@ -36,6 +36,23 @@ func TestParseOpenAIUsageNormalizesCacheCreationAlias(t *testing.T) {
 	}
 }
 
+// TestParseOpenAIUsageCodebuddyPromptCache verifies that CodeBuddy's top-level
+// prompt_cache_hit_tokens / prompt_cache_write_tokens are mapped to the shared
+// CacheReadTokens / CacheCreationTokens buckets.
+func TestParseOpenAIUsageCodebuddyPromptCache(t *testing.T) {
+	data := []byte(`{"usage":{"prompt_tokens":1674,"completion_tokens":8,"total_tokens":1682,"prompt_cache_hit_tokens":1664,"prompt_cache_miss_tokens":10,"prompt_cache_write_tokens":0,"credit":0.01}}`)
+	detail := ParseOpenAIUsage(data)
+	if detail.InputTokens != 1674 {
+		t.Fatalf("input tokens = %d, want 1674", detail.InputTokens)
+	}
+	if detail.CacheReadTokens != 1664 {
+		t.Fatalf("cache read tokens = %d, want 1664", detail.CacheReadTokens)
+	}
+	if detail.CachedTokens != 1664 {
+		t.Fatalf("cached tokens = %d, want 1664", detail.CachedTokens)
+	}
+}
+
 func TestParseOpenAIUsageResponses(t *testing.T) {
 	data := []byte(`{"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":9}}}`)
 	detail := ParseOpenAIUsage(data)
