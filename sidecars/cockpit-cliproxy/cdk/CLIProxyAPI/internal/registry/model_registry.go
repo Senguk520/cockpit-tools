@@ -55,6 +55,12 @@ type ModelInfo struct {
 	// SupportedOutputModalities lists supported output modalities (e.g., TEXT, IMAGE)
 	SupportedOutputModalities []string `json:"supportedOutputModalities,omitempty"`
 
+	// SupportsImages indicates whether the model accepts image input.
+	// Populated for CodeBuddy models from the official client's app.asar
+	// supportsImages capability flag. It drives vision-proxy routing: text-only
+	// models that receive image input are transparently routed/pre-processed.
+	SupportsImages bool `json:"supports_images,omitempty"`
+
 	// Thinking holds provider-specific reasoning/thinking budget capabilities.
 	// This is optional and currently used for Gemini thinking budget normalization.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
