@@ -118,6 +118,7 @@ func newDefaultAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewCodexAuthenticator(),
 		sdkAuth.NewClaudeAuthenticator(),
 		sdkAuth.NewXAIAuthenticator(),
+		sdkAuth.NewCodebuddyAuthenticator(),
 	)
 }
 
@@ -437,6 +438,8 @@ func (s *Service) ensureExecutorsForAuthWithMode(a *coreauth.Auth, forceReplace 
 		s.coreManager.RegisterExecutor(executor.NewKimiExecutor(s.cfg))
 	case "xai":
 		s.coreManager.RegisterExecutor(executor.NewXAIExecutor(s.cfg))
+	case "codebuddy":
+		s.coreManager.RegisterExecutor(executor.NewCodebuddyExecutor(s.cfg))
 	default:
 		providerKey := strings.ToLower(strings.TrimSpace(a.Provider))
 		if providerKey == "" {
@@ -506,9 +509,24 @@ func (s *Service) applyConfigUpdate(newCfg *config.Config) {
 	nextStrategy := strings.ToLower(strings.TrimSpace(newCfg.Routing.Strategy))
 	normalizeStrategy := func(strategy string) string {
 		switch strategy {
-		case "fill-first", "fillfirst", "ff":
+		case "fill-first", "fillfirst", "ff", "single_account", "single-account":
 			return "fill-first"
+		case "random":
+			return "random"
+		case "quota_high_first", "quota-high-first":
+			return "quota_high_first"
+		case "quota_low_first", "quota-low-first":
+			return "quota_low_first"
+		case "plan_high_first", "plan-high-first":
+			return "plan_high_first"
+		case "plan_low_first", "plan-low-first":
+			return "plan_low_first"
+		case "expiry_soon_first", "expiry-soon-first":
+			return "expiry_soon_first"
+		case "custom":
+			return "custom"
 		default:
+			// auto and unknown strategies fall back to round-robin.
 			return "round-robin"
 		}
 	}
@@ -527,6 +545,20 @@ func (s *Service) applyConfigUpdate(newCfg *config.Config) {
 		switch nextStrategy {
 		case "fill-first":
 			selector = &coreauth.FillFirstSelector{}
+		case "random":
+			selector = &coreauth.RandomSelector{}
+		case "quota_high_first":
+			selector = coreauth.NewQuotaHighFirstSelector()
+		case "quota_low_first":
+			selector = coreauth.NewQuotaLowFirstSelector()
+		case "plan_high_first":
+			selector = coreauth.NewPlanHighFirstSelector()
+		case "plan_low_first":
+			selector = coreauth.NewPlanLowFirstSelector()
+		case "expiry_soon_first":
+			selector = coreauth.NewExpirySoonFirstSelector()
+		case "custom":
+			selector = coreauth.NewCustomSelector()
 		default:
 			selector = &coreauth.RoundRobinSelector{}
 		}
@@ -1162,6 +1194,9 @@ func (s *Service) registerModelsForAuth(a *coreauth.Auth) {
 		models = applyExcludedModels(models, excluded)
 	case "xai":
 		models = registry.GetXAIModels()
+		models = applyExcludedModels(models, excluded)
+	case "codebuddy":
+		models = registry.GetCodebuddyModels()
 		models = applyExcludedModels(models, excluded)
 	default:
 		// Handle OpenAI-compatibility providers by name using config
