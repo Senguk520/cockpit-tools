@@ -132,8 +132,14 @@ func GetCodebuddyModels() []*ModelInfo {
 
 // codebuddyVisionBackendWhitelist lists CodeBuddy models whose official app.asar
 // supportsImages flag is false but which the live backend verifiably routes to a
-// vision sub-model (confirmed 2026-08-20 with a content-rich image). They are
-// treated as vision-capable so the vision-proxy layer does not re-route them.
+// vision sub-model. They are treated as vision-capable so the vision-proxy layer
+// does not re-route them.
+//
+// NOTE (2026-08-21): deepseek-v4-flash / deepseek-v4-pro were removed from this
+// list — live testing through the CLIProxy relay showed the backend returns a
+// "this model does not support image input" refusal text for them (the images
+// reach the text model unchanged instead of being routed to a vision sub-model).
+// They now fall through to the vision-proxy layer (preprocess via hy3-preview).
 var codebuddyVisionBackendWhitelist = map[string]struct{}{
 	"glm-5.1": {},
 	"glm-5.2": {},
