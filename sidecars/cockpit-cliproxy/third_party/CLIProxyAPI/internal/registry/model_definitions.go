@@ -145,6 +145,27 @@ var codebuddyVisionBackendWhitelist = map[string]struct{}{
 	"glm-5.2": {},
 }
 
+// CodebuddyMaxCompletionTokensDefault is the fallback max completion token
+// ceiling shared by CodeBuddy models when a specific value is unknown. The
+// synced catalog and the static models.json fallback both declare 32768 for
+// CodeBuddy models.
+const CodebuddyMaxCompletionTokensDefault = 32768
+
+// CodebuddyModelMaxCompletionTokens returns the max completion tokens ceiling
+// for a CodeBuddy model, falling back to CodebuddyMaxCompletionTokensDefault
+// when the model is unknown or declares no explicit limit. Callers use this to
+// clamp oversized `max_tokens` values (e.g. Cursor sends 65536) that the strict
+// backend rejects with `400 invalid_parameter_value`.
+func CodebuddyModelMaxCompletionTokens(modelID string) int {
+	modelID = strings.TrimSpace(modelID)
+	for _, m := range GetCodebuddyModels() {
+		if m != nil && strings.EqualFold(m.ID, modelID) && m.MaxCompletionTokens > 0 {
+			return m.MaxCompletionTokens
+		}
+	}
+	return CodebuddyMaxCompletionTokensDefault
+}
+
 // CodebuddyModelSupportsImages reports whether the given CodeBuddy model accepts
 // image input. It consults, in order:
 //  1. The measured backend whitelist (models the live backend verifiably routes
