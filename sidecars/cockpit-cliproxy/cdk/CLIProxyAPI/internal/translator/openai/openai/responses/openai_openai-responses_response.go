@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +16,30 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// traceToolCall is an unconditional diagnostic trace (independent of the
+// CODEBUDDY_DEBUG_BODY env var) used to capture the raw upstream tool_calls
+// argument sequence for a real client session. It appends to a log file under
+// CODEBUDDY_DEBUG_BODY_DIR (default docs/log relative to the sidecar CWD).
+var traceToolCallMu sync.Mutex
+
+func traceToolCall(phase, msg string) {
+	dir := os.Getenv("CODEBUDDY_DEBUG_BODY_DIR")
+	if dir == "" {
+		dir = filepath.Join("docs", "log")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	traceToolCallMu.Lock()
+	defer traceToolCallMu.Unlock()
+	f, err := os.OpenFile(filepath.Join(dir, "toolcall_trace.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(fmt.Sprintf("%s [%s] %s\n", time.Now().Format("15:04:05.000"), phase, msg))
+}
 
 type oaiToResponsesStateReasoning struct {
 	ReasoningID   string
@@ -46,6 +73,12 @@ type oaiToResponsesState struct {
 	// function item done state
 	FuncArgsDone map[string]bool
 	FuncItemDone map[string]bool
+	// whether a response.function_call_arguments.delta was emitted during the
+	// stream for a given tool call (incremental fragments). When false, the
+	// arguments arrived as a single consolidated snapshot and the delta is
+	// emitted once alongside the .done event so delta-accumulating clients
+	// (e.g. Cursor) still receive the full arguments.
+	FuncArgsDeltaEmitted map[string]bool
 	// usage aggregation
 	PromptTokens     int64
 	CachedTokens     int64
@@ -194,7 +227,13 @@ func responseToolCallItem(callID, chatName, args, status string, spec responsesT
 	item := []byte(`{"id":"","type":"function_call","status":"","arguments":"","call_id":"","name":""}`)
 	item, _ = sjson.SetBytes(item, "id", responseToolCallItemID(callID, false))
 	item, _ = sjson.SetBytes(item, "status", status)
-	item, _ = sjson.SetBytes(item, "arguments", canonicalizeToolArguments(args))
+	if status != "in_progress" {
+		// At the "added" stage arguments are still empty: keep the empty-string
+		// default from the template (the OpenAI Responses API uses "", not "{}"),
+		// so clients that seed their argument buffer from this field don't
+		// concatenate a leading "{}" with the streamed deltas into "{}{...}".
+		item, _ = sjson.SetBytes(item, "arguments", canonicalizeToolArguments(args))
+	}
 	item, _ = sjson.SetBytes(item, "call_id", callID)
 	if spec.name != "" {
 		item, _ = sjson.SetBytes(item, "name", spec.name)
@@ -209,6 +248,39 @@ func responseToolCallItem(callID, chatName, args, status string, spec responsesT
 
 func emitRespEvent(event string, payload []byte) []byte {
 	return translatorcommon.SSEEventData(event, payload)
+}
+
+// isCompleteJSONObject reports whether s is exactly one complete JSON object
+// (not a partial fragment). Used to distinguish upstream "full-snapshot"
+// argument deltas (must overwrite) from incremental fragments (must append).
+func isCompleteJSONObject(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	if !gjson.Valid(trimmed) {
+		return false
+	}
+	return gjson.Parse(trimmed).IsObject()
+}
+
+// isEmptyToolArguments reports whether a full-snapshot arguments value carries
+// no real content (empty object "{}", empty string, or whitespace). Such
+// snapshots must not overwrite real arguments: some backends re-send a trailing
+// "{}" after the real payload, which would otherwise clobber it.
+func isEmptyToolArguments(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	if !gjson.Valid(trimmed) {
+		return false
+	}
+	res := gjson.Parse(trimmed)
+	if res.IsObject() {
+		return len(res.Map()) == 0
+	}
+	return false
 }
 
 func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte, nextSeq func() int) []byte {
@@ -355,9 +427,10 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			MsgItemAdded:    make(map[int]bool),
 			MsgContentAdded: make(map[int]bool),
 			MsgItemDone:     make(map[int]bool),
-			FuncArgsDone:    make(map[string]bool),
-			FuncItemDone:    make(map[string]bool),
-			Reasonings:      make([]oaiToResponsesStateReasoning, 0),
+			FuncArgsDone:         make(map[string]bool),
+			FuncItemDone:         make(map[string]bool),
+			FuncArgsDeltaEmitted: make(map[string]bool),
+			Reasonings:           make([]oaiToResponsesStateReasoning, 0),
 		}
 	}
 	st := (*param).(*oaiToResponsesState)
@@ -416,6 +489,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		st.MsgItemDone = make(map[int]bool)
 		st.FuncArgsDone = make(map[string]bool)
 		st.FuncItemDone = make(map[string]bool)
+		st.FuncArgsDeltaEmitted = make(map[string]bool)
 		st.PromptTokens = 0
 		st.CachedTokens = 0
 		st.CompletionTokens = 0
@@ -648,23 +722,42 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						}
 
 						if args := tc.Get("function.arguments"); args.Exists() && args.String() != "" {
+							argStr := args.String()
+							traceToolCall("delta", fmt.Sprintf("idx=%d toolIndex=%d name=%q arguments=%q", idx, toolIndex, st.FuncNames[key], argStr))
 							refCallID := st.FuncCallIDs[key]
 							if refCallID == "" {
 								refCallID = newCallID
 							}
+							if isCompleteJSONObject(argStr) {
+								if isEmptyToolArguments(argStr) {
+									// Empty "{}" snapshot: keep any real arguments
+									// already accumulated instead of clobbering them.
+									return true
+								}
+								// Full snapshot: overwrite the buffer (not append) so
+								// repeated snapshots don't concatenate into "{}{}".
+								// The delta is emitted once on the .done event with the
+								// final accumulated value (see below) so clients that
+								// rely on arguments.delta events still receive it.
+								st.FuncArgsBuf[key].Reset()
+								st.FuncArgsBuf[key].WriteString(argStr)
+								return true
+							}
+							// Incremental fragment: append, and for function tools emit a delta.
+							st.FuncArgsBuf[key].WriteString(argStr)
 							if refCallID != "" {
-								outputIndex := st.FuncOutputIx[key]
 								spec := toolSpecs[st.FuncNames[key]]
 								if spec.kind != responsesToolKindCustom && spec.kind != responsesToolKindToolSearch {
+									outputIndex := st.FuncOutputIx[key]
 									ad := []byte(`{"type":"response.function_call_arguments.delta","sequence_number":0,"item_id":"","output_index":0,"delta":""}`)
 									ad, _ = sjson.SetBytes(ad, "sequence_number", nextSeq())
 									ad, _ = sjson.SetBytes(ad, "item_id", responseToolCallItemID(refCallID, false))
 									ad, _ = sjson.SetBytes(ad, "output_index", outputIndex)
-									ad, _ = sjson.SetBytes(ad, "delta", args.String())
+									ad, _ = sjson.SetBytes(ad, "delta", argStr)
 									out = append(out, emitRespEvent("response.function_call_arguments.delta", ad))
+									st.FuncArgsDeltaEmitted[key] = true
 								}
 							}
-							st.FuncArgsBuf[key].WriteString(args.String())
 						}
 						return true
 					})
@@ -743,6 +836,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						if b := st.FuncArgsBuf[key]; b != nil && b.Len() > 0 {
 							args = canonicalizeToolArguments(b.String())
 						}
+						traceToolCall("done", fmt.Sprintf("key=%s callID=%s finalArgs=%q", key, callID, args))
 						spec := toolSpecs[st.FuncNames[key]]
 						if spec.kind == responsesToolKindCustom {
 							input := customToolInputFromChatArguments(args)
@@ -761,6 +855,20 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 							inputDone, _ = sjson.SetBytes(inputDone, "input", input)
 							out = append(out, emitRespEvent("response.custom_tool_call_input.done", inputDone))
 						} else if spec.kind != responsesToolKindToolSearch {
+							// If no incremental deltas were emitted during the stream
+							// (the arguments arrived as a single consolidated snapshot),
+							// emit the complete arguments as one arguments.delta now so
+							// delta-accumulating clients (e.g. Cursor) still receive
+							// them before the .done event closes the item.
+							if !st.FuncArgsDeltaEmitted[key] && args != "{}" {
+								fcDelta := []byte(`{"type":"response.function_call_arguments.delta","sequence_number":0,"item_id":"","output_index":0,"delta":""}`)
+								fcDelta, _ = sjson.SetBytes(fcDelta, "sequence_number", nextSeq())
+								fcDelta, _ = sjson.SetBytes(fcDelta, "item_id", responseToolCallItemID(callID, false))
+								fcDelta, _ = sjson.SetBytes(fcDelta, "output_index", outputIndex)
+								fcDelta, _ = sjson.SetBytes(fcDelta, "delta", args)
+								out = append(out, emitRespEvent("response.function_call_arguments.delta", fcDelta))
+								st.FuncArgsDeltaEmitted[key] = true
+							}
 							fcDone := []byte(`{"type":"response.function_call_arguments.done","sequence_number":0,"item_id":"","output_index":0,"arguments":""}`)
 							fcDone, _ = sjson.SetBytes(fcDone, "sequence_number", nextSeq())
 							fcDone, _ = sjson.SetBytes(fcDone, "item_id", responseToolCallItemID(callID, false))
