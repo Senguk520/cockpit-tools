@@ -117,6 +117,7 @@ type manifest struct {
 	CustomRoutingRules         []customRoutingRule `json:"customRoutingRules"`
 	ImmediateSSEResponse       bool                `json:"immediateSseResponse"`
 	MaxConcurrentImageRequests int                 `json:"maxConcurrentImageRequests"`
+	VisionMode                 string              `json:"visionMode"`
 	DebugLogs                  *bool               `json:"debugLogs,omitempty"`
 
 	apiKeyByValue     map[string]*apiKeySpec
@@ -131,6 +132,19 @@ type manifest struct {
 	// modelMu guards ModelIDs so the periodic codebuddy model sync can update
 	// the catalog while HTTP requests concurrently read it.
 	modelMu sync.RWMutex
+}
+
+// visionProxyEnabled reports whether the vision-proxy layer is active (mode is
+// "routing" or "preprocess"). Used by /v1/models to report `input_modalities:
+// ["text","image"]` for non-vision models that the proxy will transparently
+// handle — otherwise clients (e.g. Cursor) filter image inputs client-side and
+// the image never reaches the relay.
+func (m *manifest) visionProxyEnabled() bool {
+	if m == nil {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(m.VisionMode))
+	return mode == "routing" || mode == "preprocess" || mode == "agentic"
 }
 
 // modelIDs returns a snapshot of the current model ID list. It is safe for
@@ -530,6 +544,7 @@ type usageDetails struct {
 	ReasoningTokens int64                    `json:"reasoningTokens,omitempty"`
 	CachedTokens    int64                    `json:"cachedTokens,omitempty"`
 	TotalTokens     int64                    `json:"totalTokens,omitempty"`
+	Credit          float64                  `json:"credit,omitempty"`
 	TokenBreakdown  coreusage.TokenBreakdown `json:"tokenBreakdown,omitempty"`
 }
 
@@ -1080,7 +1095,7 @@ func (p *requestPolicy) middleware() gin.HandlerFunc {
 			if isCodexClientModelsRequest(c.Request) {
 				c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec, contextWindowsForAPIKey(p.manifest, spec)))
 			} else {
-				c.JSON(http.StatusOK, buildModelsResponse(models))
+				c.JSON(http.StatusOK, buildModelsResponse(models, p.manifest.visionProxyEnabled()))
 			}
 			c.Abort()
 			return
@@ -1344,14 +1359,37 @@ func isCodexClientModelsRequest(r *http.Request) bool {
 	return ok
 }
 
-func buildModelsResponse(models []string) gin.H {
+// buildModelsResponse renders an OpenAI-style /v1/models payload. Each entry
+// carries `input_modalities` so that clients (e.g. Cursor) can correctly
+// detect vision-capable models instead of defaulting to text-only and
+// filtering image inputs client-side.
+//
+// Vision capability is derived from registry.CodebuddyModelSupportsImages,
+// which combines the measured backend whitelist (deepseek-v4-flash/pro,
+// glm-5.1/5.2 — the live CodeBuddy backend routes these text models to a
+// vision sub-model when images are present) with the official app.asar
+// supportsImages flag (hy3 / hy3-preview and other true vision models).
+// buildModelsResponse renders an OpenAI-style /v1/models payload. Each entry
+// carries `input_modalities` so clients (e.g. Cursor) can detect vision-capable
+// models instead of defaulting to text-only and filtering images client-side.
+//
+// A model reports image capability when either:
+//  1. the backend natively supports images for it (registry.CodebuddyModelSupportsImages), or
+//  2. the vision-proxy layer is active and will transparently describe/handle
+//     images for it (preprocess/routing via hy3-preview).
+func buildModelsResponse(models []string, visionProxyEnabled bool) gin.H {
 	data := make([]gin.H, 0, len(models))
 	for _, model := range models {
+		modalities := []any{"text"}
+		if internalregistry.CodebuddyModelSupportsImages(model) || visionProxyEnabled {
+			modalities = []any{"text", "image"}
+		}
 		data = append(data, gin.H{
-			"id":       model,
-			"object":   "model",
-			"created":  0,
-			"owned_by": "openai",
+			"id":               model,
+			"object":           "model",
+			"created":          0,
+			"owned_by":         "openai",
+			"input_modalities": modalities,
 		})
 	}
 	return gin.H{"object": "list", "data": data}
@@ -3283,6 +3321,7 @@ func (p *usagePlugin) HandleUsage(ctx context.Context, record coreusage.Record) 
 			ReasoningTokens: record.Detail.ReasoningTokens,
 			CachedTokens:    record.Detail.CachedTokens,
 			TotalTokens:     record.Detail.TotalTokens,
+			Credit:          record.Detail.Credit,
 			TokenBreakdown:  record.Detail.TokenBreakdown,
 		},
 		RequestedAtMS: record.RequestedAt.UnixMilli(),
@@ -4988,7 +5027,7 @@ func (s *relayServer) handleModels(c *gin.Context) {
 		c.JSON(http.StatusOK, buildCodexClientModelsResponse(models, spec, contextWindowsForAPIKey(s.manifest, spec)))
 		return
 	}
-	c.JSON(http.StatusOK, buildModelsResponse(models))
+	c.JSON(http.StatusOK, buildModelsResponse(models, s.manifest.visionProxyEnabled()))
 }
 
 func (s *relayServer) handleResponses(c *gin.Context) {
