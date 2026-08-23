@@ -54,7 +54,10 @@ type Detail struct {
 	CacheReadTokens     int64
 	CacheCreationTokens int64
 	TotalTokens         int64
-	TokenBreakdown      TokenBreakdown
+	// Credit holds the monetary credit consumed by the request. Only the
+	// CodeBuddy (Tencent) backend reports this field (usage.credit).
+	Credit         float64
+	TokenBreakdown TokenBreakdown
 }
 
 type requestedModelAliasContextKey struct{}
