@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +16,30 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// traceToolCall is an unconditional diagnostic trace (independent of the
+// CODEBUDDY_DEBUG_BODY env var) used to capture the raw upstream tool_calls
+// argument sequence for a real client session. It appends to a log file under
+// CODEBUDDY_DEBUG_BODY_DIR (default docs/log relative to the sidecar CWD).
+var traceToolCallMu sync.Mutex
+
+func traceToolCall(phase, msg string) {
+	dir := os.Getenv("CODEBUDDY_DEBUG_BODY_DIR")
+	if dir == "" {
+		dir = filepath.Join("docs", "log")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	traceToolCallMu.Lock()
+	defer traceToolCallMu.Unlock()
+	f, err := os.OpenFile(filepath.Join(dir, "toolcall_trace.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(fmt.Sprintf("%s [%s] %s\n", time.Now().Format("15:04:05.000"), phase, msg))
+}
 
 type oaiToResponsesStateReasoning struct {
 	ReasoningID   string
@@ -43,6 +70,7 @@ type oaiToResponsesState struct {
 	MsgItemAdded    map[int]bool // whether response.output_item.added emitted for message
 	MsgContentAdded map[int]bool // whether response.content_part.added emitted for message
 	MsgItemDone     map[int]bool // whether message done events were emitted
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 	// function item state
 	FuncItemAdded  map[string]bool
 	FuncItemCustom map[string]bool
@@ -52,6 +80,17 @@ type oaiToResponsesState struct {
 	// these are emitted as custom_tool_call items instead of function_call
 	CustomToolNames map[string]struct{}
 	FinishReason    string
+=======
+	// function item done state
+	FuncArgsDone map[string]bool
+	FuncItemDone map[string]bool
+	// whether a response.function_call_arguments.delta was emitted during the
+	// stream for a given tool call (incremental fragments). When false, the
+	// arguments arrived as a single consolidated snapshot and the delta is
+	// emitted once alongside the .done event so delta-accumulating clients
+	// (e.g. Cursor) still receive the full arguments.
+	FuncArgsDeltaEmitted map[string]bool
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 	// usage aggregation
 	PromptTokens     int64
 	CachedTokens     int64
@@ -64,10 +103,169 @@ type oaiToResponsesState struct {
 // responseIDCounter provides a process-wide unique counter for synthesized response identifiers.
 var responseIDCounter uint64
 
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
+=======
+type responsesToolSpec struct {
+	kind      string
+	name      string
+	namespace string
+}
+
+const (
+	responsesToolKindFunction   = "function"
+	responsesToolKindCustom     = "custom"
+	responsesToolKindToolSearch = "tool_search"
+)
+
+func toolSpecsFromRequest(requestRawJSON []byte) map[string]responsesToolSpec {
+	specs := make(map[string]responsesToolSpec)
+	if len(requestRawJSON) == 0 {
+		return specs
+	}
+	root := gjson.ParseBytes(requestRawJSON)
+	addToolSpecs(root.Get("tools"), "", specs)
+	// Codex Desktop Responses Lite ships tool definitions via additional_tools
+	// input items when top-level tools is null.
+	if input := root.Get("input"); input.Exists() && input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			if item.Get("type").String() == "additional_tools" {
+				addToolSpecs(item.Get("tools"), "", specs)
+			}
+			return true
+		})
+	}
+	collectToolSearchOutputSpecs(root.Get("input"), specs)
+	return specs
+}
+
+func addToolSpecs(tools gjson.Result, namespace string, specs map[string]responsesToolSpec) {
+	if !tools.IsArray() {
+		return
+	}
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		toolType := tool.Get("type").String()
+		switch toolType {
+		case "function", "custom":
+			name := tool.Get("name").String()
+			if strings.TrimSpace(name) == "" {
+				return true
+			}
+			chatName := name
+			if namespace != "" {
+				chatName = flattenNamespaceToolName(namespace, name)
+			}
+			specs[chatName] = responsesToolSpec{
+				kind:      toolType,
+				name:      name,
+				namespace: namespace,
+			}
+		case "tool_search":
+			specs[toolSearchChatName] = responsesToolSpec{
+				kind: responsesToolKindToolSearch,
+				name: toolSearchChatName,
+			}
+		case "namespace":
+			childNamespace := tool.Get("name").String()
+			if childNamespace == "" {
+				childNamespace = namespace
+			}
+			children := tool.Get("tools")
+			if !children.IsArray() {
+				children = tool.Get("children")
+			}
+			addToolSpecs(children, childNamespace, specs)
+		}
+		return true
+	})
+}
+
+func collectToolSearchOutputSpecs(value gjson.Result, specs map[string]responsesToolSpec) {
+	if !value.Exists() {
+		return
+	}
+	switch {
+	case value.IsArray():
+		value.ForEach(func(_, item gjson.Result) bool {
+			collectToolSearchOutputSpecs(item, specs)
+			return true
+		})
+	case value.IsObject():
+		if value.Get("type").String() == "tool_search_output" {
+			addToolSpecs(value.Get("tools"), "", specs)
+		}
+		value.ForEach(func(_, child gjson.Result) bool {
+			collectToolSearchOutputSpecs(child, specs)
+			return true
+		})
+	}
+}
+
+func responseToolCallItemID(callID string, custom bool) string {
+	if custom {
+		return fmt.Sprintf("ctc_%s", callID)
+	}
+	return fmt.Sprintf("fc_%s", callID)
+}
+
+func customToolInputFromChatArguments(arguments string) string {
+	trimmed := strings.TrimSpace(arguments)
+	if trimmed == "" {
+		return ""
+	}
+	input := gjson.Get(trimmed, "input")
+	if input.Exists() && input.Type == gjson.String {
+		return input.String()
+	}
+	return arguments
+}
+
+func responseToolCallItem(callID, chatName, args, status string, spec responsesToolSpec) []byte {
+	switch spec.kind {
+	case responsesToolKindToolSearch:
+		item := []byte(`{"type":"tool_search_call","call_id":"","status":"","execution":"client","arguments":{}}`)
+		item, _ = sjson.SetBytes(item, "call_id", callID)
+		item, _ = sjson.SetBytes(item, "status", status)
+		if gjson.Valid(args) {
+			item, _ = sjson.SetRawBytes(item, "arguments", []byte(args))
+		}
+		return item
+	case responsesToolKindCustom:
+		item := []byte(`{"id":"","type":"custom_tool_call","status":"","input":"","call_id":"","name":""}`)
+		item, _ = sjson.SetBytes(item, "id", responseToolCallItemID(callID, true))
+		item, _ = sjson.SetBytes(item, "status", status)
+		item, _ = sjson.SetBytes(item, "input", customToolInputFromChatArguments(args))
+		item, _ = sjson.SetBytes(item, "call_id", callID)
+		item, _ = sjson.SetBytes(item, "name", spec.name)
+		return item
+	}
+	item := []byte(`{"id":"","type":"function_call","status":"","arguments":"","call_id":"","name":""}`)
+	item, _ = sjson.SetBytes(item, "id", responseToolCallItemID(callID, false))
+	item, _ = sjson.SetBytes(item, "status", status)
+	if status != "in_progress" {
+		// At the "added" stage arguments are still empty: keep the empty-string
+		// default from the template (the OpenAI Responses API uses "", not "{}"),
+		// so clients that seed their argument buffer from this field don't
+		// concatenate a leading "{}" with the streamed deltas into "{}{...}".
+		item, _ = sjson.SetBytes(item, "arguments", canonicalizeToolArguments(args))
+	}
+	item, _ = sjson.SetBytes(item, "call_id", callID)
+	if spec.name != "" {
+		item, _ = sjson.SetBytes(item, "name", spec.name)
+		if spec.namespace != "" {
+			item, _ = sjson.SetBytes(item, "namespace", spec.namespace)
+		}
+	} else {
+		item, _ = sjson.SetBytes(item, "name", chatName)
+	}
+	return item
+}
+
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 func emitRespEvent(event string, payload []byte) []byte {
 	return translatorcommon.SSEEventData(event, payload)
 }
 
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 func incompleteByFinishReason(reason string) ([]byte, bool) {
 	switch reason {
 	case "length", "max_tokens":
@@ -77,6 +275,39 @@ func incompleteByFinishReason(reason string) ([]byte, bool) {
 	default:
 		return nil, false
 	}
+=======
+// isCompleteJSONObject reports whether s is exactly one complete JSON object
+// (not a partial fragment). Used to distinguish upstream "full-snapshot"
+// argument deltas (must overwrite) from incremental fragments (must append).
+func isCompleteJSONObject(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	if !gjson.Valid(trimmed) {
+		return false
+	}
+	return gjson.Parse(trimmed).IsObject()
+}
+
+// isEmptyToolArguments reports whether a full-snapshot arguments value carries
+// no real content (empty object "{}", empty string, or whitespace). Such
+// snapshots must not overwrite real arguments: some backends re-send a trailing
+// "{}" after the real payload, which would otherwise clobber it.
+func isEmptyToolArguments(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return true
+	}
+	if !gjson.Valid(trimmed) {
+		return false
+	}
+	res := gjson.Parse(trimmed)
+	if res.IsObject() {
+		return len(res.Map()) == 0
+	}
+	return false
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 }
 
 func buildResponsesCompletedEvent(st *oaiToResponsesState, requestRawJSON []byte, nextSeq func() int) []byte {
@@ -265,11 +496,18 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			MsgItemAdded:    make(map[int]bool),
 			MsgContentAdded: make(map[int]bool),
 			MsgItemDone:     make(map[int]bool),
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 			FuncItemAdded:   make(map[string]bool),
 			FuncItemCustom:  make(map[string]bool),
 			FuncArgsDone:    make(map[string]bool),
 			FuncItemDone:    make(map[string]bool),
 			Reasonings:      make([]oaiToResponsesStateReasoning, 0),
+=======
+			FuncArgsDone:         make(map[string]bool),
+			FuncItemDone:         make(map[string]bool),
+			FuncArgsDeltaEmitted: make(map[string]bool),
+			Reasonings:           make([]oaiToResponsesStateReasoning, 0),
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 		}
 	}
 	st := (*param).(*oaiToResponsesState)
@@ -289,6 +527,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 	}
 
 	root := gjson.ParseBytes(rawJSON)
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 	if !isDone {
 		obj := root.Get("object")
 		if obj.Exists() && obj.String() != "" && obj.String() != "chat.completion.chunk" {
@@ -297,6 +536,66 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		if !root.Get("choices").Exists() || !root.Get("choices").IsArray() {
 			return [][]byte{}
 		}
+=======
+	obj := root.Get("object")
+	if obj.Exists() && obj.String() != "" && obj.String() != "chat.completion.chunk" {
+		return [][]byte{}
+	}
+	if !root.Get("choices").Exists() || !root.Get("choices").IsArray() {
+		return [][]byte{}
+	}
+
+	nextSeq := func() int { st.Seq++; return st.Seq }
+	allocOutputIndex := func() int {
+		ix := st.NextOutputIx
+		st.NextOutputIx++
+		return ix
+	}
+	toolStateKey := func(outputIndex, toolIndex int) string { return fmt.Sprintf("%d:%d", outputIndex, toolIndex) }
+	var out [][]byte
+
+	if !st.Started {
+		st.ResponseID = root.Get("id").String()
+		st.Created = root.Get("created").Int()
+		// reset aggregation state for a new streaming response
+		st.MsgTextBuf = make(map[int]*strings.Builder)
+		st.ReasoningBuf.Reset()
+		st.ReasoningID = ""
+		st.ReasoningIndex = 0
+		st.FuncArgsBuf = make(map[string]*strings.Builder)
+		st.FuncNames = make(map[string]string)
+		st.FuncCallIDs = make(map[string]string)
+		st.FuncOutputIx = make(map[string]int)
+		st.MsgOutputIx = make(map[int]int)
+		st.NextOutputIx = 0
+		st.MsgItemAdded = make(map[int]bool)
+		st.MsgContentAdded = make(map[int]bool)
+		st.MsgItemDone = make(map[int]bool)
+		st.FuncArgsDone = make(map[string]bool)
+		st.FuncItemDone = make(map[string]bool)
+		st.FuncArgsDeltaEmitted = make(map[string]bool)
+		st.PromptTokens = 0
+		st.CachedTokens = 0
+		st.CompletionTokens = 0
+		st.TotalTokens = 0
+		st.ReasoningTokens = 0
+		st.UsageSeen = false
+		st.CompletionPending = false
+		st.CompletedEmitted = false
+		// response.created
+		created := []byte(`{"type":"response.created","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","background":false,"error":null,"output":[]}}`)
+		created, _ = sjson.SetBytes(created, "sequence_number", nextSeq())
+		created, _ = sjson.SetBytes(created, "response.id", st.ResponseID)
+		created, _ = sjson.SetBytes(created, "response.created_at", st.Created)
+		out = append(out, emitRespEvent("response.created", created))
+
+		inprog := []byte(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress"}}`)
+		inprog, _ = sjson.SetBytes(inprog, "sequence_number", nextSeq())
+		inprog, _ = sjson.SetBytes(inprog, "response.id", st.ResponseID)
+		inprog, _ = sjson.SetBytes(inprog, "response.created_at", st.Created)
+		out = append(out, emitRespEvent("response.in_progress", inprog))
+		st.Started = true
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 	}
 
 	if usage := root.Get("usage"); usage.Exists() {
@@ -750,7 +1049,46 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						}
 
 						if args := tc.Get("function.arguments"); args.Exists() && args.String() != "" {
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 							st.FuncArgsBuf[key].WriteString(args.String())
+=======
+							argStr := args.String()
+							traceToolCall("delta", fmt.Sprintf("idx=%d toolIndex=%d name=%q arguments=%q", idx, toolIndex, st.FuncNames[key], argStr))
+							refCallID := st.FuncCallIDs[key]
+							if refCallID == "" {
+								refCallID = newCallID
+							}
+							if isCompleteJSONObject(argStr) {
+								if isEmptyToolArguments(argStr) {
+									// Empty "{}" snapshot: keep any real arguments
+									// already accumulated instead of clobbering them.
+									return true
+								}
+								// Full snapshot: overwrite the buffer (not append) so
+								// repeated snapshots don't concatenate into "{}{}".
+								// The delta is emitted once on the .done event with the
+								// final accumulated value (see below) so clients that
+								// rely on arguments.delta events still receive it.
+								st.FuncArgsBuf[key].Reset()
+								st.FuncArgsBuf[key].WriteString(argStr)
+								return true
+							}
+							// Incremental fragment: append, and for function tools emit a delta.
+							st.FuncArgsBuf[key].WriteString(argStr)
+							if refCallID != "" {
+								spec := toolSpecs[st.FuncNames[key]]
+								if spec.kind != responsesToolKindCustom && spec.kind != responsesToolKindToolSearch {
+									outputIndex := st.FuncOutputIx[key]
+									ad := []byte(`{"type":"response.function_call_arguments.delta","sequence_number":0,"item_id":"","output_index":0,"delta":""}`)
+									ad, _ = sjson.SetBytes(ad, "sequence_number", nextSeq())
+									ad, _ = sjson.SetBytes(ad, "item_id", responseToolCallItemID(refCallID, false))
+									ad, _ = sjson.SetBytes(ad, "output_index", outputIndex)
+									ad, _ = sjson.SetBytes(ad, "delta", argStr)
+									out = append(out, emitRespEvent("response.function_call_arguments.delta", ad))
+									st.FuncArgsDeltaEmitted[key] = true
+								}
+							}
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 						}
 						emitToolItem(key, false)
 						emitPendingFunctionArgs(key)
@@ -763,8 +1101,131 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			// deferred until the terminal [DONE] marker so late usage-only chunks can
 			// still populate response.usage.
 			if fr := choice.Get("finish_reason"); fr.Exists() && fr.String() != "" {
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 				st.FinishReason = fr.String()
 				finalizeOpenItems()
+=======
+				// Emit message done events for all indices that started a message
+				if len(st.MsgItemAdded) > 0 {
+					// sort indices for deterministic order
+					idxs := make([]int, 0, len(st.MsgItemAdded))
+					for i := range st.MsgItemAdded {
+						idxs = append(idxs, i)
+					}
+					sort.Slice(idxs, func(i, j int) bool { return st.MsgOutputIx[idxs[i]] < st.MsgOutputIx[idxs[j]] })
+					for _, i := range idxs {
+						if st.MsgItemAdded[i] && !st.MsgItemDone[i] {
+							msgOutputIndex := st.MsgOutputIx[i]
+							fullText := ""
+							if b := st.MsgTextBuf[i]; b != nil {
+								fullText = b.String()
+							}
+							done := []byte(`{"type":"response.output_text.done","sequence_number":0,"item_id":"","output_index":0,"content_index":0,"text":"","logprobs":[]}`)
+							done, _ = sjson.SetBytes(done, "sequence_number", nextSeq())
+							done, _ = sjson.SetBytes(done, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, i))
+							done, _ = sjson.SetBytes(done, "output_index", msgOutputIndex)
+							done, _ = sjson.SetBytes(done, "content_index", 0)
+							done, _ = sjson.SetBytes(done, "text", fullText)
+							out = append(out, emitRespEvent("response.output_text.done", done))
+
+							partDone := []byte(`{"type":"response.content_part.done","sequence_number":0,"item_id":"","output_index":0,"content_index":0,"part":{"type":"output_text","annotations":[],"logprobs":[],"text":""}}`)
+							partDone, _ = sjson.SetBytes(partDone, "sequence_number", nextSeq())
+							partDone, _ = sjson.SetBytes(partDone, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, i))
+							partDone, _ = sjson.SetBytes(partDone, "output_index", msgOutputIndex)
+							partDone, _ = sjson.SetBytes(partDone, "content_index", 0)
+							partDone, _ = sjson.SetBytes(partDone, "part.text", fullText)
+							out = append(out, emitRespEvent("response.content_part.done", partDone))
+
+							itemDone := []byte(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}}`)
+							itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
+							itemDone, _ = sjson.SetBytes(itemDone, "output_index", msgOutputIndex)
+							itemDone, _ = sjson.SetBytes(itemDone, "item.id", fmt.Sprintf("msg_%s_%d", st.ResponseID, i))
+							itemDone, _ = sjson.SetBytes(itemDone, "item.content.0.text", fullText)
+							out = append(out, emitRespEvent("response.output_item.done", itemDone))
+							st.MsgItemDone[i] = true
+						}
+					}
+				}
+
+				if st.ReasoningID != "" {
+					stopReasoning(st.ReasoningBuf.String())
+					st.ReasoningBuf.Reset()
+				}
+
+				// Emit function call done events for any active function calls
+				if len(st.FuncCallIDs) > 0 {
+					keys := make([]string, 0, len(st.FuncCallIDs))
+					for key := range st.FuncCallIDs {
+						keys = append(keys, key)
+					}
+					sort.Slice(keys, func(i, j int) bool {
+						left := st.FuncOutputIx[keys[i]]
+						right := st.FuncOutputIx[keys[j]]
+						return left < right || (left == right && keys[i] < keys[j])
+					})
+					for _, key := range keys {
+						callID := st.FuncCallIDs[key]
+						if callID == "" || st.FuncItemDone[key] {
+							continue
+						}
+						outputIndex := st.FuncOutputIx[key]
+						args := "{}"
+						if b := st.FuncArgsBuf[key]; b != nil && b.Len() > 0 {
+							args = canonicalizeToolArguments(b.String())
+						}
+						traceToolCall("done", fmt.Sprintf("key=%s callID=%s finalArgs=%q", key, callID, args))
+						spec := toolSpecs[st.FuncNames[key]]
+						if spec.kind == responsesToolKindCustom {
+							input := customToolInputFromChatArguments(args)
+							if input != "" {
+								inputDelta := []byte(`{"type":"response.custom_tool_call_input.delta","sequence_number":0,"item_id":"","output_index":0,"delta":""}`)
+								inputDelta, _ = sjson.SetBytes(inputDelta, "sequence_number", nextSeq())
+								inputDelta, _ = sjson.SetBytes(inputDelta, "item_id", responseToolCallItemID(callID, true))
+								inputDelta, _ = sjson.SetBytes(inputDelta, "output_index", outputIndex)
+								inputDelta, _ = sjson.SetBytes(inputDelta, "delta", input)
+								out = append(out, emitRespEvent("response.custom_tool_call_input.delta", inputDelta))
+							}
+							inputDone := []byte(`{"type":"response.custom_tool_call_input.done","sequence_number":0,"item_id":"","output_index":0,"input":""}`)
+							inputDone, _ = sjson.SetBytes(inputDone, "sequence_number", nextSeq())
+							inputDone, _ = sjson.SetBytes(inputDone, "item_id", responseToolCallItemID(callID, true))
+							inputDone, _ = sjson.SetBytes(inputDone, "output_index", outputIndex)
+							inputDone, _ = sjson.SetBytes(inputDone, "input", input)
+							out = append(out, emitRespEvent("response.custom_tool_call_input.done", inputDone))
+						} else if spec.kind != responsesToolKindToolSearch {
+							// If no incremental deltas were emitted during the stream
+							// (the arguments arrived as a single consolidated snapshot),
+							// emit the complete arguments as one arguments.delta now so
+							// delta-accumulating clients (e.g. Cursor) still receive
+							// them before the .done event closes the item.
+							if !st.FuncArgsDeltaEmitted[key] && args != "{}" {
+								fcDelta := []byte(`{"type":"response.function_call_arguments.delta","sequence_number":0,"item_id":"","output_index":0,"delta":""}`)
+								fcDelta, _ = sjson.SetBytes(fcDelta, "sequence_number", nextSeq())
+								fcDelta, _ = sjson.SetBytes(fcDelta, "item_id", responseToolCallItemID(callID, false))
+								fcDelta, _ = sjson.SetBytes(fcDelta, "output_index", outputIndex)
+								fcDelta, _ = sjson.SetBytes(fcDelta, "delta", args)
+								out = append(out, emitRespEvent("response.function_call_arguments.delta", fcDelta))
+								st.FuncArgsDeltaEmitted[key] = true
+							}
+							fcDone := []byte(`{"type":"response.function_call_arguments.done","sequence_number":0,"item_id":"","output_index":0,"arguments":""}`)
+							fcDone, _ = sjson.SetBytes(fcDone, "sequence_number", nextSeq())
+							fcDone, _ = sjson.SetBytes(fcDone, "item_id", responseToolCallItemID(callID, false))
+							fcDone, _ = sjson.SetBytes(fcDone, "output_index", outputIndex)
+							fcDone, _ = sjson.SetBytes(fcDone, "arguments", args)
+							out = append(out, emitRespEvent("response.function_call_arguments.done", fcDone))
+						}
+
+						item := responseToolCallItem(callID, st.FuncNames[key], args, "completed", spec)
+						itemDone := []byte(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{}}`)
+						itemDone, _ = sjson.SetBytes(itemDone, "sequence_number", nextSeq())
+						itemDone, _ = sjson.SetBytes(itemDone, "output_index", outputIndex)
+						itemDone, _ = sjson.SetRawBytes(itemDone, "item", item)
+						out = append(out, emitRespEvent("response.output_item.done", itemDone))
+						st.FuncItemDone[key] = true
+						st.FuncArgsDone[key] = true
+					}
+				}
+				st.CompletionPending = true
+>>>>>>> 93522684 (fix(codebuddy): dedupe full-snapshot tool_calls and emit arguments delta):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/translator/openai/openai/responses/openai_openai-responses_response.go
 			}
 
 			return true
