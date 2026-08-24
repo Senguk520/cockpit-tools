@@ -96,6 +96,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		APIKey:          apiKey,
 		RequestID:       requestID,
 		ReasoningEffort: reasoningEffort,
+		VisionSubagent:  record.VisionSubagent,
 	})
 	if err != nil {
 		return
@@ -113,6 +114,7 @@ type queuedUsageDetail struct {
 	APIKey          string `json:"api_key"`
 	RequestID       string `json:"request_id"`
 	ReasoningEffort string `json:"reasoning_effort"`
+	VisionSubagent  bool   `json:"vision_subagent"`
 }
 
 type requestDetail struct {

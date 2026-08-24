@@ -29,6 +29,9 @@ type Record struct {
 	ReasoningEffort string
 	// ServiceTier stores the client-requested service tier for request event logs.
 	ServiceTier string
+	// VisionSubagent marks requests handled by the pure-text vision sub-agent
+	// loop (text-only model + vision model), so the UI can render a badge.
+	VisionSubagent bool
 	RequestedAt time.Time
 	Latency     time.Duration
 	TTFT        time.Duration
