@@ -135,17 +135,48 @@ func GetCodebuddyModels() []*ModelInfo {
 // vision sub-model (confirmed 2026-08-20 with a content-rich image). They are
 // treated as vision-capable so the vision-proxy layer does not re-route them.
 var codebuddyVisionBackendWhitelist = map[string]struct{}{
-	"deepseek-v4-flash": {},
+	"glm-5.1": {},
+	"glm-5.2": {},
+}
+
+// codebuddyVisionBlacklist lists CodeBuddy models whose backend supportsImages
+// flag is true but which verifiably reject image input at inference time (the
+// backend returns a "this model does not support image input" refusal text).
+// They are treated as text-only so the vision-proxy layer routes them through
+// the configured vision model (hy3-preview) instead of passing images through.
+var codebuddyVisionBlacklist = map[string]struct{}{
 	"deepseek-v4-pro":   {},
-	"glm-5.1":           {},
-	"glm-5.2":           {},
+	"deepseek-v4-flash": {},
+}
+
+// CodebuddyMaxCompletionTokensDefault is the fallback max completion token
+// ceiling shared by CodeBuddy models when a specific value is unknown. The
+// synced catalog and the static models.json fallback both declare 32768 for
+// CodeBuddy models.
+const CodebuddyMaxCompletionTokensDefault = 32768
+
+// CodebuddyModelMaxCompletionTokens returns the max completion tokens ceiling
+// for a CodeBuddy model, falling back to CodebuddyMaxCompletionTokensDefault
+// when the model is unknown or declares no explicit limit. Callers use this to
+// clamp oversized `max_tokens` values (e.g. Cursor sends 65536) that the strict
+// backend rejects with `400 invalid_parameter_value`.
+func CodebuddyModelMaxCompletionTokens(modelID string) int {
+	modelID = strings.TrimSpace(modelID)
+	for _, m := range GetCodebuddyModels() {
+		if m != nil && strings.EqualFold(m.ID, modelID) && m.MaxCompletionTokens > 0 {
+			return m.MaxCompletionTokens
+		}
+	}
+	return CodebuddyMaxCompletionTokensDefault
 }
 
 // CodebuddyModelSupportsImages reports whether the given CodeBuddy model accepts
 // image input. It consults, in order:
-//  1. The measured backend whitelist (models the live backend verifiably routes
+//  1. The measured blacklist (models the backend flags as vision-capable but
+//     which verifiably reject image input, e.g. deepseek-v4-pro/flash).
+//  2. The measured backend whitelist (models the live backend verifiably routes
 //     to a vision sub-model despite app.asar marking them text-only).
-//  2. The official client's app.asar supportsImages flag (or the static
+//  3. The official client's app.asar supportsImages flag (or the static
 //     models.json fallback when the client is not installed).
 //
 // Unknown or empty model IDs report false.
@@ -154,7 +185,11 @@ func CodebuddyModelSupportsImages(modelID string) bool {
 	if modelID == "" {
 		return false
 	}
-	if _, ok := codebuddyVisionBackendWhitelist[strings.ToLower(modelID)]; ok {
+	key := strings.ToLower(modelID)
+	if _, ok := codebuddyVisionBlacklist[key]; ok {
+		return false
+	}
+	if _, ok := codebuddyVisionBackendWhitelist[key]; ok {
 		return true
 	}
 	for _, m := range GetCodebuddyModels() {
