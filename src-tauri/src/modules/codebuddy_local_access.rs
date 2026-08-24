@@ -1110,6 +1110,10 @@ async fn ingest_sidecar_log_event(value: &Value) {
                     .get("errorMessage")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                vision_subagent: value
+                    .get("visionSubagent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
 
             let mut runtime = gateway_runtime().lock().await;
