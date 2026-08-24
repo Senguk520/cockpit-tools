@@ -480,6 +480,7 @@ type requestDiagnosticPayload struct {
 	Path            string `json:"path,omitempty"`
 	RequestKind     string `json:"requestKind,omitempty"`
 	Model           string `json:"model,omitempty"`
+	VisionSubagent  bool   `json:"visionSubagent,omitempty"`
 	APIKeyID        string `json:"apiKeyId,omitempty"`
 	APIKeyLabel     string `json:"apiKeyLabel,omitempty"`
 	Transport       string `json:"transport,omitempty"`
@@ -1252,20 +1253,21 @@ func (p *requestPolicy) emitRequestCompleted(c *gin.Context, requestID string, s
 	latencyMS := time.Since(startedAt).Milliseconds()
 	completedAtMS := time.Now().UnixMilli()
 	p.emitter.emit(requestDiagnosticPayload{
-		Type:          "request_completed",
-		RequestID:     requestID,
-		Method:        c.Request.Method,
-		Path:          requestPath(c.Request),
-		RequestKind:   requestKind,
-		Model:         model,
-		APIKeyID:      stringFromAPIKey(spec, "id"),
-		APIKeyLabel:   stringFromAPIKey(spec, "label"),
-		Transport:     diagnosticTransport(c.Request),
-		Status:        status,
-		LatencyMS:     latencyMS,
-		CompletedAtMS: completedAtMS,
-		Aborted:       c.IsAborted(),
-		ErrorMessage:  strings.TrimSpace(c.Errors.String()),
+		Type:           "request_completed",
+		RequestID:      requestID,
+		Method:         c.Request.Method,
+		Path:           requestPath(c.Request),
+		RequestKind:    requestKind,
+		Model:          model,
+		VisionSubagent: internallogging.GetVisionSubagent(c.Request.Context()),
+		APIKeyID:       stringFromAPIKey(spec, "id"),
+		APIKeyLabel:    stringFromAPIKey(spec, "label"),
+		Transport:      diagnosticTransport(c.Request),
+		Status:         status,
+		LatencyMS:      latencyMS,
+		CompletedAtMS:  completedAtMS,
+		Aborted:        c.IsAborted(),
+		ErrorMessage:   strings.TrimSpace(c.Errors.String()),
 	})
 	if p.tracker == nil || !shouldEmitRequestDiagnostic(c.Request) {
 		return
@@ -8344,6 +8346,12 @@ func relayContext(c *gin.Context) context.Context {
 	if c == nil || c.Request == nil {
 		return context.Background()
 	}
+	// Attach the vision sub-agent holder to the request context so the
+	// downstream executor's SetVisionSubagent and the request-completed
+	// diagnostic's GetVisionSubagent observe the same holder instance. Without
+	// this, both sides would hold distinct (or missing) holders and the
+	// request_completed event's visionSubagent flag would always be false.
+	c.Request = c.Request.WithContext(internallogging.WithVisionSubagentHolder(c.Request.Context()))
 	endpoint := c.Request.Method
 	if c.Request.URL != nil {
 		endpoint += " " + c.Request.URL.Path

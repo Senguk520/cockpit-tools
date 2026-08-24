@@ -36,6 +36,7 @@ type Record struct {
 	ReasoningEffort string
 	// ServiceTier stores the client-requested service tier.
 	ServiceTier string
+<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/sdk/cliproxy/usage/manager.go
 	// RequestServiceTier is a deprecated input-only alias retained for existing
 	// plugin callers. It is normalized into ServiceTier and never emitted.
 	RequestServiceTier string
@@ -45,6 +46,8 @@ type Record struct {
 	// nil or true means generation is enabled; only an explicit false disables generation.
 	// Use GenerateFlag to set the value and GenerateEnabled to read it with the default.
 	Generate    *bool
+=======
+>>>>>>> ca941912 (feat(codebuddy): track vision sub-agent requests end-to-end):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/sdk/cliproxy/usage/manager.go
 	// VisionSubagent marks requests handled by the pure-text vision sub-agent
 	// loop (text-only model + vision model), so the UI can render a badge.
 	VisionSubagent bool
