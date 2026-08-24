@@ -1175,19 +1175,32 @@ async fn ingest_sidecar_log_event(value: &Value) {
             if request_id.is_empty() {
                 return;
             }
-            let input_tokens = value
-                .get("usage")
-                .and_then(|v| v.get("tokenBreakdown"))
-                .and_then(|v| v.get("input"))
-                .and_then(|v| v.get("total_tokens"))
+            // 优先读 sidecar 顶层 inputTokens/outputTokens（视觉子代理聚合后
+            // TokenBreakdown 可能因 CodeBuddy 语义未知而回退为 Unclassified，
+            // 导致 tokenBreakdown.input/output.total_tokens 为 0），
+            // 回退到 tokenBreakdown 嵌套字段保持对旧 sidecar 的兼容。
+            let usage = value.get("usage");
+            let input_tokens = usage
+                .and_then(|v| v.get("inputTokens"))
                 .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    usage
+                        .and_then(|v| v.get("tokenBreakdown"))
+                        .and_then(|v| v.get("input"))
+                        .and_then(|v| v.get("total_tokens"))
+                        .and_then(|v| v.as_u64())
+                })
                 .unwrap_or(0);
-            let output_tokens = value
-                .get("usage")
-                .and_then(|v| v.get("tokenBreakdown"))
-                .and_then(|v| v.get("output"))
-                .and_then(|v| v.get("total_tokens"))
+            let output_tokens = usage
+                .and_then(|v| v.get("outputTokens"))
                 .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    usage
+                        .and_then(|v| v.get("tokenBreakdown"))
+                        .and_then(|v| v.get("output"))
+                        .and_then(|v| v.get("total_tokens"))
+                        .and_then(|v| v.as_u64())
+                })
                 .unwrap_or(0);
             let credit = value
                 .get("usage")
