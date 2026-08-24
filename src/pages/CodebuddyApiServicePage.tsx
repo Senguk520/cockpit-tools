@@ -2557,6 +2557,7 @@ function renderModelLabel(model: string | null | undefined, visionSubagent?: boo
 }
 
 function LogsTab() {
+  const { t } = useTranslation();
   const [stats, setStats] = useState<CodebuddyLocalAccessStats | null>(null);
   const [logs, setLogs] = useState<CodebuddyLocalAccessLogPage | null>(null);
   const [page, setPage] = useState(1);
