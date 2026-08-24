@@ -2542,6 +2542,20 @@ function ModelsTab(props: {
 
 /* ----------------------------- Logs ----------------------------- */
 
+// renderModelLabel renders the request-log model cell. When the request was
+// handled by the pure-text vision sub-agent (visionSubagent flag), a blue
+// "视" pill is appended to the plain model label.
+function renderModelLabel(model: string | null | undefined, visionSubagent?: boolean) {
+  if (!model) return "-";
+  if (!visionSubagent) return model;
+  return (
+    <>
+      {model}
+      <span className="cb-api-vision-badge" title="由「纯文本视觉子代理」处理（主模型 + 视觉模型协作）">视</span>
+    </>
+  );
+}
+
 function LogsTab() {
   const [stats, setStats] = useState<CodebuddyLocalAccessStats | null>(null);
   const [logs, setLogs] = useState<CodebuddyLocalAccessLogPage | null>(null);
@@ -2720,7 +2734,7 @@ function LogsTab() {
                 {logs.logs.map((log) => (
                   <tr key={log.requestId}>
                     <td>{new Date(log.timestamp).toLocaleTimeString()}</td>
-                    <td>{log.model || "-"}</td>
+                    <td>{renderModelLabel(log.model, log.visionSubagent)}</td>
                     <td>{log.apiKeyId || "-"}</td>
                     <td>
                       <span className={`cb-api-log-status ${log.success ? "ok" : "err"}`}>
