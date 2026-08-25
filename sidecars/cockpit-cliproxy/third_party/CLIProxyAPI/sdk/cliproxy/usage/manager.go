@@ -45,6 +45,9 @@ type Record struct {
 	// nil or true means generation is enabled; only an explicit false disables generation.
 	// Use GenerateFlag to set the value and GenerateEnabled to read it with the default.
 	Generate    *bool
+	// VisionSubagent marks requests handled by the pure-text vision sub-agent
+	// loop (text-only model + vision model), so the UI can render a badge.
+	VisionSubagent bool
 	RequestedAt time.Time
 	Latency     time.Duration
 	TTFT        time.Duration
@@ -70,6 +73,9 @@ type Detail struct {
 	CacheReadTokens     int64
 	CacheCreationTokens int64
 	TotalTokens         int64
+	// Credit holds the monetary credit consumed by the request. Only the
+	// CodeBuddy (Tencent) backend reports this field (usage.credit).
+	Credit             float64
 	TokenBreakdown      TokenBreakdown
 	ResponseServiceTier string
 }
