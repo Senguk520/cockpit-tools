@@ -682,7 +682,7 @@ export function FloatingCardWindow() {
         }
         await getCurrentWebview().setZoom(
           typeof config.ui_scale === 'number' && Number.isFinite(config.ui_scale)
-            ? Math.min(2, Math.max(0.8, config.ui_scale))
+            ? Math.min(2, Math.max(0.3, config.ui_scale))
             : 1,
         );
         setAlwaysOnTop(Boolean(config.floating_card_always_on_top));
@@ -1133,7 +1133,9 @@ export function FloatingCardWindow() {
   ]);
 
   const isCurrentViewed = Boolean(viewedAccount?.id && viewedAccount.id === currentAccount?.id);
-  const visibleQuotaItemLimit = selectedPlatform === 'antigravity' ? 3 : 2;
+  // Cursor's account page shows 3 primary bars (Total / Auto+Composer / API).
+  const visibleQuotaItemLimit =
+    selectedPlatform === 'antigravity' || selectedPlatform === 'cursor' ? 3 : 2;
   const visibleQuotaItems = presentation?.quotaItems.slice(0, visibleQuotaItemLimit) ?? [];
   const accountStateLabel = viewedAccount
     ? isCurrentViewed

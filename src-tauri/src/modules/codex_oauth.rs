@@ -18,17 +18,39 @@ const AUTH_ENDPOINT: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
 const SCOPES: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
-const ORIGINATOR: &str = "codex_vscode";
+const ORIGINATOR: &str = "Codex Desktop";
 const OAUTH_CALLBACK_PORT: u16 = 1455;
 const OAUTH_PORT_IN_USE_CODE: &str = "CODEX_OAUTH_PORT_IN_USE";
 const OAUTH_STATE_FILE: &str = "codex_oauth_pending.json";
 const OAUTH_WINDOW_LABEL: &str = "codex-oauth-incognito";
 const OAUTH_TIMEOUT_SECONDS: i64 = 300;
 const TOKEN_REFRESH_SKEW_SECONDS: i64 = 300;
+pub const ID_TOKEN_REFRESH_LEAD_SECONDS: i64 = 10 * 60;
 const TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(25);
+const DEVICE_USER_CODE_ENDPOINT: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+const DEVICE_TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+const DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
+const DEVICE_EXCHANGE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
+const DEVICE_TIMEOUT_SECONDS: u64 = 15 * 60;
+const DEVICE_DEFAULT_POLL_SECONDS: u64 = 5;
 
 pub fn get_callback_port() -> u16 {
     OAUTH_CALLBACK_PORT
+}
+
+fn apply_codex_auth_identity_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    request
+        .header(
+            "User-Agent",
+            format!(
+                "{}/{} ({}; {})",
+                ORIGINATOR,
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        )
+        .header("originator", ORIGINATOR)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +58,22 @@ pub fn get_callback_port() -> u16 {
 pub struct CodexOAuthLoginStartResponse {
     pub login_id: String,
     pub auth_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDeviceAuthStartResponse {
+    pub login_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub poll_interval_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexDeviceAuthErrorEvent {
+    login_id: String,
+    error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +100,14 @@ struct OAuthState {
     port: u16,
     expires_at: i64,
     code: Option<String>,
+    #[serde(default)]
+    device_auth_id: Option<String>,
+    #[serde(default)]
+    device_user_code: Option<String>,
+    #[serde(default)]
+    device_poll_interval_seconds: Option<u64>,
+    #[serde(default)]
+    exchange_redirect_uri: Option<String>,
 }
 
 lazy_static::lazy_static! {
@@ -125,6 +171,11 @@ fn load_pending_state_from_disk() -> Option<OAuthState> {
 
 fn persist_state_to_disk(state: Option<&OAuthState>) {
     let result = match state {
+        // Device auth is tied to an in-process poller. Do not restore a stale
+        // device code after restart as if it were a local callback flow.
+        Some(value) if value.device_auth_id.is_some() => {
+            crate::modules::oauth_pending_state::clear(OAUTH_STATE_FILE)
+        }
         Some(value) => crate::modules::oauth_pending_state::save(OAUTH_STATE_FILE, value),
         None => crate::modules::oauth_pending_state::clear(OAUTH_STATE_FILE),
     };
@@ -149,6 +200,9 @@ fn set_oauth_state(state: Option<OAuthState>) {
 }
 
 fn ensure_callback_listener_for_state(app_handle: &AppHandle, state: &OAuthState) {
+    if state.device_auth_id.is_some() {
+        return;
+    }
     if state.expires_at <= now_timestamp() {
         clear_oauth_state_if_matches(&state.state, &state.login_id);
         return;
@@ -207,6 +261,241 @@ fn find_available_port() -> Result<u16, String> {
         )),
         Err(e) => Err(format!("无法绑定端口 {}: {}", OAUTH_CALLBACK_PORT, e)),
     }
+}
+
+fn parse_device_poll_interval(value: Option<&serde_json::Value>) -> u64 {
+    value
+        .and_then(|item| item.as_u64().or_else(|| item.as_str()?.parse().ok()))
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEVICE_DEFAULT_POLL_SECONDS)
+}
+
+async fn request_device_user_code() -> Result<(String, String, u64), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(TOKEN_REFRESH_TIMEOUT)
+        .timeout(TOKEN_REFRESH_TIMEOUT)
+        .build()
+        .map_err(|error| format!("创建 Codex 设备授权 HTTP 客户端失败: {}", error))?;
+    let response = client
+        .post(DEVICE_USER_CODE_ENDPOINT)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({ "client_id": CLIENT_ID }))
+        .send()
+        .await
+        .map_err(|error| format!("请求 Codex 设备授权码失败: {}", error))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| format!("读取 Codex 设备授权响应失败: {}", error))?;
+    if !status.is_success() {
+        return Err(format!("Codex 设备授权码请求失败: status={}", status));
+    }
+    let value: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| format!("解析 Codex 设备授权响应失败: {}", error))?;
+    let device_auth_id = value
+        .get("device_auth_id")
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let user_code = value
+        .get("user_code")
+        .or_else(|| value.get("usercode"))
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if device_auth_id.is_empty() || user_code.is_empty() {
+        return Err("Codex 设备授权响应缺少 device_auth_id 或 user_code".to_string());
+    }
+    Ok((
+        device_auth_id,
+        user_code,
+        parse_device_poll_interval(value.get("interval")),
+    ))
+}
+
+async fn poll_device_token(
+    login_id: String,
+    device_auth_id: String,
+    user_code: String,
+    poll_interval_seconds: u64,
+    app_handle: AppHandle,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(DEVICE_TIMEOUT_SECONDS);
+    let client = match reqwest::Client::builder()
+        .connect_timeout(TOKEN_REFRESH_TIMEOUT)
+        .timeout(TOKEN_REFRESH_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            emit_device_auth_error(
+                &app_handle,
+                &login_id,
+                format!("创建 HTTP 客户端失败: {}", error),
+            );
+            return;
+        }
+    };
+    loop {
+        let still_active = OAUTH_STATE.lock().unwrap().as_ref().is_some_and(|state| {
+            state.login_id == login_id
+                && state.device_auth_id.as_deref() == Some(device_auth_id.as_str())
+        });
+        if !still_active {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            clear_oauth_state_for_login_id(&login_id);
+            let _ = app_handle.emit(
+                "codex-oauth-login-timeout",
+                CodexOAuthLoginTimeoutEvent {
+                    login_id: login_id.clone(),
+                    callback_url: DEVICE_VERIFICATION_URL.to_string(),
+                    timeout_seconds: DEVICE_TIMEOUT_SECONDS,
+                },
+            );
+            return;
+        }
+        let response = client
+            .post(DEVICE_TOKEN_ENDPOINT)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({
+                "device_auth_id": device_auth_id,
+                "user_code": user_code,
+            }))
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => {
+                let body = match response.text().await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        logger::log_warn(&format!("读取 Codex 设备令牌响应失败: {}", error));
+                        continue;
+                    }
+                };
+                let value: serde_json::Value = match serde_json::from_str(&body) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        logger::log_warn(&format!("解析 Codex 设备令牌响应失败: {}", error));
+                        continue;
+                    }
+                };
+                let code = value
+                    .get("authorization_code")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let verifier = value
+                    .get("code_verifier")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let challenge = value
+                    .get("code_challenge")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or_default()
+                    .trim();
+                if code.is_empty() || verifier.is_empty() || challenge.is_empty() {
+                    emit_device_auth_error(
+                        &app_handle,
+                        &login_id,
+                        "Codex 设备令牌响应缺少 authorization_code/code_verifier/code_challenge"
+                            .to_string(),
+                    );
+                    return;
+                }
+                let mut guard = OAUTH_STATE.lock().unwrap();
+                if let Some(state) = guard.as_mut().filter(|state| {
+                    state.login_id == login_id
+                        && state.device_auth_id.as_deref() == Some(device_auth_id.as_str())
+                }) {
+                    state.code = Some(code.to_string());
+                    state.code_verifier = verifier.to_string();
+                    state.exchange_redirect_uri = Some(DEVICE_EXCHANGE_REDIRECT_URI.to_string());
+                    persist_state_to_disk(Some(state));
+                    drop(guard);
+                    let _ = app_handle.emit(
+                        "codex-oauth-login-completed",
+                        CodexOAuthLoginCallbackEvent { login_id },
+                    );
+                }
+                return;
+            }
+            Ok(response)
+                if response.status() == reqwest::StatusCode::FORBIDDEN
+                    || response.status() == reqwest::StatusCode::NOT_FOUND => {}
+            Ok(response) => {
+                emit_device_auth_error(
+                    &app_handle,
+                    &login_id,
+                    format!("Codex 设备授权轮询失败: status={}", response.status()),
+                );
+                return;
+            }
+            Err(error) => logger::log_warn(&format!("Codex 设备授权轮询请求失败: {}", error)),
+        }
+        tokio::time::sleep(Duration::from_secs(poll_interval_seconds.max(1))).await;
+    }
+}
+
+fn emit_device_auth_error(app_handle: &AppHandle, login_id: &str, error: String) {
+    logger::log_warn(&format!(
+        "Codex 设备授权失败: login_id={}, error={}",
+        login_id, error
+    ));
+    clear_oauth_state_for_login_id(login_id);
+    let _ = app_handle.emit(
+        "codex-device-auth-error",
+        CodexDeviceAuthErrorEvent {
+            login_id: login_id.to_string(),
+            error,
+        },
+    );
+}
+
+pub async fn start_device_auth(
+    app_handle: AppHandle,
+) -> Result<CodexDeviceAuthStartResponse, String> {
+    hydrate_oauth_state_if_missing();
+    if OAUTH_STATE.lock().unwrap().is_some() {
+        return Err("Codex OAuth 登录会话已存在，请先取消当前流程".to_string());
+    }
+    let (device_auth_id, user_code, poll_interval_seconds) = request_device_user_code().await?;
+    let login_id = generate_base64url_token();
+    let state = OAuthState {
+        login_id: login_id.clone(),
+        auth_url: DEVICE_VERIFICATION_URL.to_string(),
+        redirect_uri: DEVICE_EXCHANGE_REDIRECT_URI.to_string(),
+        code_verifier: String::new(),
+        state: generate_base64url_token(),
+        port: 0,
+        expires_at: now_timestamp() + DEVICE_TIMEOUT_SECONDS as i64,
+        code: None,
+        device_auth_id: Some(device_auth_id.clone()),
+        device_user_code: Some(user_code.clone()),
+        device_poll_interval_seconds: Some(poll_interval_seconds),
+        exchange_redirect_uri: Some(DEVICE_EXCHANGE_REDIRECT_URI.to_string()),
+    };
+    set_oauth_state(Some(state));
+    tokio::spawn(poll_device_token(
+        login_id.clone(),
+        device_auth_id,
+        user_code.clone(),
+        poll_interval_seconds,
+        app_handle,
+    ));
+    Ok(CodexDeviceAuthStartResponse {
+        login_id,
+        user_code,
+        verification_url: DEVICE_VERIFICATION_URL.to_string(),
+        poll_interval_seconds,
+    })
 }
 
 fn notify_cancel(port: u16) {
@@ -373,6 +662,17 @@ fn clear_oauth_state_if_matches(expected_state: &str, expected_login_id: &str) {
     }
 }
 
+fn clear_oauth_state_for_login_id(expected_login_id: &str) {
+    let should_clear = OAUTH_STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|state| state.login_id == expected_login_id);
+    if should_clear {
+        set_oauth_state(None);
+    }
+}
+
 pub async fn start_oauth_login(
     app_handle: AppHandle,
 ) -> Result<CodexOAuthLoginStartResponse, String> {
@@ -413,6 +713,10 @@ pub async fn start_oauth_login(
         port,
         expires_at: now_timestamp() + OAUTH_TIMEOUT_SECONDS,
         code: None,
+        device_auth_id: None,
+        device_user_code: None,
+        device_poll_interval_seconds: None,
+        exchange_redirect_uri: None,
     };
 
     set_oauth_state(Some(oauth_state));
@@ -663,8 +967,9 @@ async fn exchange_code_for_token_internal(
     code: &str,
     code_verifier: &str,
     port: u16,
+    exchange_redirect_uri: Option<&str>,
 ) -> Result<CodexTokens, String> {
-    let redirect_uri = format!("http://localhost:{}/auth/callback", port);
+    let redirect_uri = resolve_exchange_redirect_uri(port, exchange_redirect_uri);
     let client = reqwest::Client::new();
 
     let params = [
@@ -677,6 +982,7 @@ async fn exchange_code_for_token_internal(
 
     logger::log_info("Codex OAuth 开始交换 Token");
 
+    // 官方 authorization-code exchange 使用 raw auth client，不附加运行时 originator headers。
     let response = client
         .post(TOKEN_ENDPOINT)
         .form(&params)
@@ -732,6 +1038,13 @@ async fn exchange_code_for_token_internal(
     })
 }
 
+fn resolve_exchange_redirect_uri(port: u16, exchange_redirect_uri: Option<&str>) -> String {
+    exchange_redirect_uri
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://localhost:{}/auth/callback", port))
+}
+
 pub async fn complete_oauth_login(login_id: &str) -> Result<CodexTokens, String> {
     hydrate_oauth_state_if_missing();
     let attempt_id = COMPLETE_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -740,7 +1053,7 @@ pub async fn complete_oauth_login(login_id: &str) -> Result<CodexTokens, String>
         "Codex OAuth 开始完成登录: attempt_id={}, login_id={}, started_at_ms={}",
         attempt_id, login_id, started_at_ms
     ));
-    let (code, code_verifier, port) = {
+    let (code, code_verifier, port, exchange_redirect_uri) = {
         let oauth_state = OAUTH_STATE.lock().unwrap();
         let state = oauth_state
             .as_ref()
@@ -764,10 +1077,22 @@ pub async fn complete_oauth_login(login_id: &str) -> Result<CodexTokens, String>
             "Codex OAuth 准备完成登录: attempt_id={}, login_id={}",
             attempt_id, login_id
         ));
-        (code, state.code_verifier.clone(), state.port)
+        (
+            code,
+            state.code_verifier.clone(),
+            state.port,
+            state.exchange_redirect_uri.clone(),
+        )
     };
 
-    let tokens = match exchange_code_for_token_internal(&code, &code_verifier, port).await {
+    let tokens = match exchange_code_for_token_internal(
+        &code,
+        &code_verifier,
+        port,
+        exchange_redirect_uri.as_deref(),
+    )
+    .await
+    {
         Ok(tokens) => tokens,
         Err(e) => {
             let finished_ms = chrono::Utc::now().timestamp_millis();
@@ -821,7 +1146,9 @@ pub fn cancel_oauth_flow_for(login_id: Option<&str>) -> Result<(), String> {
     };
     set_oauth_state(None);
 
-    notify_cancel(port);
+    if port > 0 {
+        notify_cancel(port);
+    }
     logger::log_info(&format!(
         "Codex OAuth 流程已取消: login_id={}",
         login_id.unwrap_or("<none>")
@@ -901,6 +1228,18 @@ pub fn is_jwt_token_expired(token: &str) -> bool {
     exp < now + TOKEN_REFRESH_SKEW_SECONDS
 }
 
+pub fn is_id_token_expired(id_token: &str) -> bool {
+    is_jwt_token_expired(id_token.trim())
+}
+
+pub fn is_id_token_refresh_due(id_token: &str) -> bool {
+    let Some(exp) = jwt_token_expiration_timestamp(id_token.trim()) else {
+        return true;
+    };
+
+    exp <= chrono::Utc::now().timestamp() + ID_TOKEN_REFRESH_LEAD_SECONDS
+}
+
 pub fn jwt_token_expiration_timestamp(token: &str) -> Option<i64> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -950,6 +1289,38 @@ pub async fn refresh_access_token(refresh_token: &str) -> Result<CodexTokens, St
     refresh_access_token_with_fallback(refresh_token, None).await
 }
 
+fn resolve_refreshed_id_token(
+    token_response: &serde_json::Value,
+    current_id_token: Option<&str>,
+) -> Result<String, String> {
+    if let Some(id_token) = token_response
+        .get("id_token")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !is_id_token_expired(id_token) {
+            return Ok(id_token.to_string());
+        }
+    }
+
+    if let Some(id_token) = current_id_token
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // OAuth refresh responses are allowed to omit id_token. Keep the old
+        // value long enough to persist a possibly rotated refresh_token. The
+        // client-runtime preparation layer validates id_token afterwards and
+        // blocks stale auth.json projection when the old value is no longer usable.
+        return Ok(id_token.to_string());
+    }
+
+    // Codex app-server authentication is based on access_token. Persist the
+    // rotated token chain even when the response omits the optional OIDC token;
+    // desktop runtime preparation will reject this empty value before launch.
+    Ok(String::new())
+}
+
 pub async fn refresh_access_token_with_fallback(
     refresh_token: &str,
     current_id_token: Option<&str>,
@@ -962,8 +1333,7 @@ pub async fn refresh_access_token_with_fallback(
 
     logger::log_info("Codex Token 刷新中...");
 
-    let response = client
-        .post(TOKEN_ENDPOINT)
+    let response = apply_codex_auth_identity_headers(client.post(TOKEN_ENDPOINT))
         .json(&serde_json::json!({
             "client_id": CLIENT_ID,
             "grant_type": "refresh_token",
@@ -1000,17 +1370,7 @@ pub async fn refresh_access_token_with_fallback(
     let token_response: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("解析 Token 响应失败: {}", e))?;
 
-    let id_token = token_response
-        .get("id_token")
-        .and_then(|v| v.as_str())
-        .map(|value| value.to_string())
-        .or_else(|| {
-            current_id_token
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| value.to_string())
-        })
-        .ok_or("响应中缺少 id_token，且本地没有可复用的旧值")?;
+    let id_token = resolve_refreshed_id_token(&token_response, current_id_token)?;
 
     let access_token = token_response
         .get("access_token")
@@ -1034,8 +1394,11 @@ pub async fn refresh_access_token_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize_url_matches_pending, is_callback_navigation, is_token_expired, OAuthState,
-        TOKEN_REFRESH_SKEW_SECONDS,
+        authorize_url_matches_pending, is_callback_navigation, is_id_token_expired,
+        is_id_token_refresh_due, is_token_expired, parse_device_poll_interval,
+        resolve_exchange_redirect_uri, resolve_refreshed_id_token, OAuthState,
+        DEVICE_DEFAULT_POLL_SECONDS, DEVICE_EXCHANGE_REDIRECT_URI, ID_TOKEN_REFRESH_LEAD_SECONDS,
+        ORIGINATOR, TOKEN_REFRESH_SKEW_SECONDS,
     };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -1043,6 +1406,28 @@ mod tests {
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
         let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string());
         format!("{}.{}.sig", header, payload)
+    }
+
+    #[test]
+    fn oauth_originator_matches_current_desktop_client() {
+        assert_eq!(ORIGINATOR, "Codex Desktop");
+    }
+
+    #[test]
+    fn device_auth_uses_official_exchange_redirect_and_poll_interval() {
+        assert_eq!(
+            resolve_exchange_redirect_uri(0, Some(DEVICE_EXCHANGE_REDIRECT_URI)),
+            DEVICE_EXCHANGE_REDIRECT_URI
+        );
+        assert_eq!(
+            parse_device_poll_interval(None),
+            DEVICE_DEFAULT_POLL_SECONDS
+        );
+        assert_eq!(parse_device_poll_interval(Some(&serde_json::json!("7"))), 7);
+        assert_eq!(
+            resolve_exchange_redirect_uri(1455, None),
+            "http://localhost:1455/auth/callback"
+        );
     }
 
     fn pending(auth_url: &str) -> OAuthState {
@@ -1055,6 +1440,10 @@ mod tests {
             port: 1455,
             expires_at: chrono::Utc::now().timestamp() + 60,
             code: None,
+            device_auth_id: None,
+            device_user_code: None,
+            device_poll_interval_seconds: None,
+            exchange_redirect_uri: None,
         }
     }
 
@@ -1127,5 +1516,67 @@ mod tests {
     fn fresh_jwt_access_token_is_not_expired() {
         let fresh = chrono::Utc::now().timestamp() + TOKEN_REFRESH_SKEW_SECONDS + 3600;
         assert!(!is_token_expired(&make_jwt(fresh)));
+    }
+
+    #[test]
+    fn expired_id_token_is_expired() {
+        let expired = chrono::Utc::now().timestamp() - 3600;
+        assert!(is_id_token_expired(&make_jwt(expired)));
+    }
+
+    #[test]
+    fn id_token_is_due_within_refresh_lead_time() {
+        let due = chrono::Utc::now().timestamp() + ID_TOKEN_REFRESH_LEAD_SECONDS - 30;
+        assert!(is_id_token_refresh_due(&make_jwt(due)));
+    }
+
+    #[test]
+    fn id_token_is_not_due_beyond_refresh_lead_time() {
+        let fresh = chrono::Utc::now().timestamp() + ID_TOKEN_REFRESH_LEAD_SECONDS + 3600;
+        assert!(!is_id_token_refresh_due(&make_jwt(fresh)));
+    }
+
+    #[test]
+    fn refreshed_id_token_prefers_fresh_response_value() {
+        let fresh = make_jwt(chrono::Utc::now().timestamp() + TOKEN_REFRESH_SKEW_SECONDS + 3600);
+        let old = make_jwt(chrono::Utc::now().timestamp() - 3600);
+        let response = serde_json::json!({ "id_token": fresh });
+
+        assert_eq!(
+            resolve_refreshed_id_token(&response, Some(&old)).expect("resolve response id_token"),
+            response["id_token"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn refreshed_id_token_reuses_only_fresh_current_value() {
+        let fresh = make_jwt(chrono::Utc::now().timestamp() + TOKEN_REFRESH_SKEW_SECONDS + 3600);
+        let response = serde_json::json!({});
+
+        assert_eq!(
+            resolve_refreshed_id_token(&response, Some(&fresh)).expect("reuse fresh id_token"),
+            fresh
+        );
+    }
+
+    #[test]
+    fn refreshed_id_token_keeps_current_value_when_response_omits_it() {
+        let expired = make_jwt(chrono::Utc::now().timestamp() - 3600);
+        let resolved = resolve_refreshed_id_token(&serde_json::json!({}), Some(&expired))
+            .expect("current id_token can be retained until runtime validation");
+
+        assert_eq!(resolved, expired);
+    }
+
+    #[test]
+    fn refreshed_id_token_omits_expired_response_value_without_losing_rotated_chain() {
+        let expired = make_jwt(chrono::Utc::now().timestamp() - 3600);
+        let response = serde_json::json!({ "id_token": expired });
+
+        assert_eq!(
+            resolve_refreshed_id_token(&response, None)
+                .expect("access refresh result remains persistable"),
+            ""
+        );
     }
 }
