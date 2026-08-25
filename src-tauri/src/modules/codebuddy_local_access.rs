@@ -4,8 +4,8 @@ use crate::models::codebuddy_local_access::{
     CodebuddyLocalAccessApiKey, CodebuddyLocalAccessCollection,
     CodebuddyLocalAccessCustomRoutingRule, CodebuddyLocalAccessImageGenerationMode,
     CodebuddyLocalAccessImageGenerationStatus, CodebuddyLocalAccessRequestKind,
-    CodebuddyLocalAccessRequestLog, CodebuddyLocalAccessRoutingStrategy,
-    CodebuddyLocalAccessScope, CodebuddyLocalAccessStats, CodebuddyLocalAccessUsageStats,
+    CodebuddyLocalAccessRequestLog, CodebuddyLocalAccessRoutingStrategy, CodebuddyLocalAccessScope,
+    CodebuddyLocalAccessStats, CodebuddyLocalAccessUsageStats,
     CODEBUDDY_ERROR_CATEGORY_CLIENT_CANCELED, CODEBUDDY_ERROR_CATEGORY_STREAM_INCOMPLETE,
     CODEBUDDY_ERROR_CATEGORY_UPSTREAM_FAILED,
 };
@@ -356,12 +356,26 @@ fn account_option(account: &CodebuddyAccount, region: &str) -> CodebuddyLocalAcc
     let (quota_remain, quota_total) = account
         .quota_raw
         .as_ref()
-        .and_then(|q| q.get("userResource")?.get("data")?.get("Response")?.get("Data")?.get("Accounts")?.as_array()?.first().cloned())
+        .and_then(|q| {
+            q.get("userResource")?
+                .get("data")?
+                .get("Response")?
+                .get("Data")?
+                .get("Accounts")?
+                .as_array()?
+                .first()
+                .cloned()
+        })
         .map(|first| {
             let remain = first
                 .get("CapacityRemain")
                 .and_then(|v| v.as_f64())
-                .or_else(|| first.get("CapacityRemainPrecise").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()));
+                .or_else(|| {
+                    first
+                        .get("CapacityRemainPrecise")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                });
             let total = first.get("CapacityNum").and_then(|v| v.as_f64());
             (remain, total)
         })
@@ -410,7 +424,11 @@ fn list_cn_accounts() -> Vec<CodebuddyLocalAccessAccountOption> {
         .collect()
 }
 
-fn auth_json_for_account(account: &CodebuddyAccount, region: &str, custom_rules: &[CodebuddyLocalAccessCustomRoutingRule]) -> Value {
+fn auth_json_for_account(
+    account: &CodebuddyAccount,
+    region: &str,
+    custom_rules: &[CodebuddyLocalAccessCustomRoutingRule],
+) -> Value {
     let base_url = if region == REGION_CN {
         BASE_URL_CN
     } else {
@@ -471,12 +489,26 @@ fn account_routing_metadata(account: &CodebuddyAccount) -> AccountRoutingMetadat
     let (quota_remain, subscription_expiry_ms) = account
         .quota_raw
         .as_ref()
-        .and_then(|q| q.get("userResource")?.get("data")?.get("Response")?.get("Data")?.get("Accounts")?.as_array()?.first().cloned())
+        .and_then(|q| {
+            q.get("userResource")?
+                .get("data")?
+                .get("Response")?
+                .get("Data")?
+                .get("Accounts")?
+                .as_array()?
+                .first()
+                .cloned()
+        })
         .map(|first| {
             let remain = first
                 .get("CapacityRemain")
                 .and_then(|v| v.as_f64())
-                .or_else(|| first.get("CapacityRemainPrecise").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()));
+                .or_else(|| {
+                    first
+                        .get("CapacityRemainPrecise")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<f64>().ok())
+                });
             let expiry = first
                 .get("CycleEndTime")
                 .and_then(|v| v.as_str())
@@ -512,8 +544,7 @@ fn parse_cycle_end_time_ms(s: &str) -> Option<i64> {
 }
 
 fn sidecar_binary_path() -> Result<PathBuf, String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("读取当前程序路径失败: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("读取当前程序路径失败: {e}"))?;
     let parent = exe
         .parent()
         .ok_or_else(|| format!("当前程序路径缺少父目录: {}", exe.display()))?;
@@ -521,12 +552,18 @@ fn sidecar_binary_path() -> Result<PathBuf, String> {
     let mut names: Vec<String> = if cfg!(target_os = "windows") {
         vec![
             format!("{CODEBUDDY_SIDECAR_BIN_NAME}.exe"),
-            format!("{CODEBUDDY_SIDECAR_BIN_NAME}-{}.exe", env!("COCKPIT_RUST_TARGET")),
+            format!(
+                "{CODEBUDDY_SIDECAR_BIN_NAME}-{}.exe",
+                env!("COCKPIT_RUST_TARGET")
+            ),
         ]
     } else {
         vec![
             CODEBUDDY_SIDECAR_BIN_NAME.to_string(),
-            format!("{CODEBUDDY_SIDECAR_BIN_NAME}-{}", env!("COCKPIT_RUST_TARGET")),
+            format!(
+                "{CODEBUDDY_SIDECAR_BIN_NAME}-{}",
+                env!("COCKPIT_RUST_TARGET")
+            ),
         ]
     };
     if !cfg!(target_os = "windows") {
@@ -597,7 +634,13 @@ fn prepare_sidecar_launch_config(
             ));
             continue;
         };
-        write_auth_file(&auths_dir, &account, REGION_INTL, &collection.custom_routing_rules, &mut expected_auth_files)?;
+        write_auth_file(
+            &auths_dir,
+            &account,
+            REGION_INTL,
+            &collection.custom_routing_rules,
+            &mut expected_auth_files,
+        )?;
         manifest_accounts.push(json!({
             "id": account.id.clone(),
             "email": account.email.clone(),
@@ -614,7 +657,13 @@ fn prepare_sidecar_launch_config(
             ));
             continue;
         };
-        write_auth_file(&auths_dir, &account, REGION_CN, &collection.custom_routing_rules, &mut expected_auth_files)?;
+        write_auth_file(
+            &auths_dir,
+            &account,
+            REGION_CN,
+            &collection.custom_routing_rules,
+            &mut expected_auth_files,
+        )?;
         manifest_accounts.push(json!({
             "id": account.id.clone(),
             "email": account.email.clone(),
@@ -632,9 +681,7 @@ fn prepare_sidecar_launch_config(
         .iter()
         .map(|id| id.to_string())
         .filter(|id| !collection.excluded_models.contains(id))
-        .filter(|id| {
-            image_models_enabled || *id != CODEBUDDY_IMAGE_MODEL_ID
-        })
+        .filter(|id| image_models_enabled || *id != CODEBUDDY_IMAGE_MODEL_ID)
         .collect();
 
     let manifest = json!({
@@ -667,10 +714,7 @@ fn prepare_sidecar_launch_config(
         json!(auths_dir.to_string_lossy().to_string()),
     );
     config.insert("debug".to_string(), json!(collection.debug_logs));
-    config.insert(
-        "api-keys".to_string(),
-        json!(client_api_keys(collection)),
-    );
+    config.insert("api-keys".to_string(), json!(client_api_keys(collection)));
     config.insert("request-log".to_string(), json!(false));
     config.insert("logging-to-file".to_string(), json!(false));
     config.insert("commercial-mode".to_string(), json!(true));
@@ -784,8 +828,8 @@ fn write_auth_file(
 }
 
 fn remove_stale_auth_files(auths_dir: &Path, expected: &HashSet<String>) -> Result<(), String> {
-    let entries = std::fs::read_dir(auths_dir)
-        .map_err(|e| format!("读取 CodeBuddy 认证目录失败: {e}"))?;
+    let entries =
+        std::fs::read_dir(auths_dir).map_err(|e| format!("读取 CodeBuddy 认证目录失败: {e}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -880,7 +924,9 @@ fn resolve_lan_ipv4() -> Option<String> {
     }
 }
 
-async fn start_sidecar_inner(collection: &CodebuddyLocalAccessCollection) -> Result<SidecarLaunchConfig, String> {
+async fn start_sidecar_inner(
+    collection: &CodebuddyLocalAccessCollection,
+) -> Result<SidecarLaunchConfig, String> {
     let base_dir = sidecar_base_dir()?;
     let launch_config = prepare_sidecar_launch_config(collection, &base_dir)?;
 
@@ -1135,10 +1181,7 @@ async fn ingest_sidecar_log_event(value: &Value) {
                 }
             }
             if log_entry.error_category.is_none() && status >= 400 {
-                apply_error_category(
-                    &mut log_entry,
-                    CODEBUDDY_ERROR_CATEGORY_UPSTREAM_FAILED,
-                );
+                apply_error_category(&mut log_entry, CODEBUDDY_ERROR_CATEGORY_UPSTREAM_FAILED);
             }
 
             runtime.request_account.remove(&request_id);
@@ -1295,10 +1338,7 @@ async fn ingest_sidecar_log_event(value: &Value) {
             }
             backfill_log_context(&mut runtime, &request_id);
 
-            let state = runtime
-                .account_health
-                .entry(account_id)
-                .or_default();
+            let state = runtime.account_health.entry(account_id).or_default();
             apply_auth_result_to_health(
                 state,
                 success,
@@ -1410,7 +1450,9 @@ async fn restore_on_startup() {
     }
     if enabled {
         if let Err(error) = reconcile_sidecar(&collection).await {
-            logger::log_error(&format!("[CodeBuddyLocalAccess] 启动时恢复 sidecar 失败: {error}"));
+            logger::log_error(&format!(
+                "[CodeBuddyLocalAccess] 启动时恢复 sidecar 失败: {error}"
+            ));
             let mut runtime = gateway_runtime().lock().await;
             runtime.last_error = Some(error);
         }
@@ -1488,10 +1530,7 @@ fn build_account_health(
 
     let build_entry =
         |account: &CodebuddyLocalAccessAccountOption| -> CodebuddyLocalAccessAccountHealth {
-            let state = health_state
-                .get(&account.id)
-                .cloned()
-                .unwrap_or_default();
+            let state = health_state.get(&account.id).cloned().unwrap_or_default();
             let (available, cooldowns) = resolve_runtime_health(&state, now_ms);
             CodebuddyLocalAccessAccountHealth {
                 account_id: account.id.clone(),
@@ -1535,7 +1574,9 @@ pub async fn codebuddy_local_access_save_collection(
 }
 
 #[tauri::command]
-pub async fn codebuddy_local_access_set_enabled(enabled: bool) -> Result<CodebuddyLocalAccessState, String> {
+pub async fn codebuddy_local_access_set_enabled(
+    enabled: bool,
+) -> Result<CodebuddyLocalAccessState, String> {
     let mut collection = {
         let mut runtime = gateway_runtime().lock().await;
         if !runtime.loaded {
@@ -1568,7 +1609,9 @@ pub async fn codebuddy_local_access_test() -> Result<String, String> {
     if !runtime.running {
         return Err("CodeBuddy 反代服务未运行".to_string());
     }
-    let port = runtime.actual_port.ok_or_else(|| "CodeBuddy 反代服务端口未知".to_string())?;
+    let port = runtime
+        .actual_port
+        .ok_or_else(|| "CodeBuddy 反代服务端口未知".to_string())?;
     drop(runtime);
 
     let url = format!("http://127.0.0.1:{port}/v1/models");
@@ -1595,9 +1638,10 @@ pub async fn codebuddy_local_access_test() -> Result<String, String> {
 /// 前端可调用此命令清理残留进程。
 #[tauri::command]
 pub async fn codebuddy_local_access_kill_port(port: u16) -> Result<usize, String> {
-    let killed = tokio::task::spawn_blocking(move || crate::modules::process::kill_port_processes(port))
-        .await
-        .map_err(|e| format!("执行 kill_port 任务失败: {e}"))??;
+    let killed =
+        tokio::task::spawn_blocking(move || crate::modules::process::kill_port_processes(port))
+            .await
+            .map_err(|e| format!("执行 kill_port 任务失败: {e}"))??;
     Ok(killed)
 }
 
@@ -1703,27 +1747,33 @@ fn build_stats(runtime: &CodebuddyGatewayRuntime) -> CodebuddyLocalAccessStats {
 
     let mut models: Vec<_> = by_model
         .into_iter()
-        .map(|(model_id, usage)| crate::models::codebuddy_local_access::CodebuddyLocalAccessModelStats {
-            model_id,
-            usage,
+        .map(|(model_id, usage)| {
+            crate::models::codebuddy_local_access::CodebuddyLocalAccessModelStats {
+                model_id,
+                usage,
+            }
         })
         .collect();
     models.sort_by(|a, b| b.usage.request_count.cmp(&a.usage.request_count));
 
     let mut keys: Vec<_> = by_api_key
         .into_iter()
-        .map(|(api_key_id, usage)| crate::models::codebuddy_local_access::CodebuddyLocalAccessApiKeyStats {
-            api_key_id,
-            usage,
+        .map(|(api_key_id, usage)| {
+            crate::models::codebuddy_local_access::CodebuddyLocalAccessApiKeyStats {
+                api_key_id,
+                usage,
+            }
         })
         .collect();
     keys.sort_by(|a, b| b.usage.request_count.cmp(&a.usage.request_count));
 
     let mut accounts: Vec<_> = by_account
         .into_iter()
-        .map(|(account_id, usage)| crate::models::codebuddy_local_access::CodebuddyLocalAccessAccountStats {
-            account_id,
-            usage,
+        .map(|(account_id, usage)| {
+            crate::models::codebuddy_local_access::CodebuddyLocalAccessAccountStats {
+                account_id,
+                usage,
+            }
         })
         .collect();
     accounts.sort_by(|a, b| b.usage.request_count.cmp(&a.usage.request_count));
@@ -1731,7 +1781,13 @@ fn build_stats(runtime: &CodebuddyGatewayRuntime) -> CodebuddyLocalAccessStats {
     stats.by_model = models;
     stats.by_api_key = keys;
     stats.by_account = accounts;
-    stats.recent_logs = runtime.request_logs.iter().rev().take(200).cloned().collect();
+    stats.recent_logs = runtime
+        .request_logs
+        .iter()
+        .rev()
+        .take(200)
+        .cloned()
+        .collect();
     stats
 }
 
@@ -2236,7 +2292,10 @@ mod tests {
             now_ms,
         );
         assert_eq!(state.consecutive_failures, 1);
-        assert_eq!(state.last_failure_category.as_deref(), Some("upstream_timeout"));
+        assert_eq!(
+            state.last_failure_category.as_deref(),
+            Some("upstream_timeout")
+        );
         assert_eq!(state.cooldowns.len(), 1);
         assert_eq!(state.cooldowns[0].model_id, "auto");
         assert_eq!(state.cooldowns[0].reason, "upstream_timeout");
@@ -2257,15 +2316,7 @@ mod tests {
         assert_eq!(state.cooldowns[0].reason, "rate_limited");
 
         // 成功：连续失败清零、恢复可用（冷却保留至过期）。
-        apply_auth_result_to_health(
-            &mut state,
-            true,
-            "",
-            0,
-            None,
-            "auto",
-            now_ms,
-        );
+        apply_auth_result_to_health(&mut state, true, "", 0, None, "auto", now_ms);
         assert_eq!(state.consecutive_failures, 0);
         assert!(state.available);
         assert_eq!(state.cooldowns.len(), 1);
@@ -2300,8 +2351,7 @@ mod tests {
         assert!(cooldowns.is_empty());
 
         // 无事件数据的账号默认可用。
-        let (available, cooldowns) =
-            resolve_runtime_health(&AccountHealthState::default(), now_ms);
+        let (available, cooldowns) = resolve_runtime_health(&AccountHealthState::default(), now_ms);
         assert!(available);
         assert!(cooldowns.is_empty());
     }
