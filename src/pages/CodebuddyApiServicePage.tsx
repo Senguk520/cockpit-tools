@@ -874,7 +874,7 @@ function OverviewTab(props: OverviewTabProps) {
 
   const scopeOptions: Array<{ value: string; label: string }> = [
     { value: "localhost", label: "localhost" },
-    { value: "lan", label: "lan" },
+    { value: "lan", label: "局域网(正在完善)" },
   ];
 
   return (
@@ -1476,7 +1476,7 @@ function KeysTab(props: {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  ))}
               </tbody>
             </table>
           )}
@@ -1673,7 +1673,7 @@ function AccountsTab(props: {
               </button>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn btn-secondary btn-sm"
                 onClick={onOpenMemberModal}
                 disabled={saving || refreshing}
                 title="管理成员"
@@ -1699,7 +1699,7 @@ function AccountsTab(props: {
                   </button>
                   <button
                     type="button"
-                    className="btn btn-primary btn-sm"
+                    className="btn btn-secondary btn-sm"
                     onClick={onOpenMemberModal}
                     disabled={saving || refreshing}
                   >
@@ -2760,7 +2760,7 @@ function LogsTab() {
                     <td>{formatNumber(log.outputTokens)}</td>
                     <td>{formatCredit(log.credit)}</td>
                   </tr>
-                ))}
+                  ))}
               </tbody>
             </table>
             <div className="cb-api-pagination" style={{ padding: "10px 14px" }}>
@@ -2936,7 +2936,7 @@ function ChatTestDialog(props: {
               {modelOptions.map((id) => (
                 <option key={id} value={id}>
                   {id}
-                </option>
+                  </option>
               ))}
             </select>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
