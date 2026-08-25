@@ -2615,6 +2615,8 @@ function LogsTab() {
     setClearingStats(true);
     try {
       setStats(await codebuddyLocalAccessService.clearCodebuddyLocalAccessStats());
+      setModelFilter("");
+      setPage(1);
       void loadLogs();
     } catch {
       // ignore
@@ -2625,6 +2627,12 @@ function LogsTab() {
   }, [clearingStats, loadLogs]);
 
   const totals = stats?.totals;
+
+  // 「按模型筛选」下拉框数据源：复用统计接口 byModel（后端已按请求量降序、去重统计），
+  //选项与日志中出现过的模型保持一致。
+  const modelOptions = (stats?.byModel ?? [])
+  .map((m) => m.modelId)
+  .filter((id) => id.length >0);
 
   const summaryCards = [
     { key: "requests", label: "总请求", value: String(totals?.requestCount ?? 0) },
@@ -2685,17 +2693,22 @@ function LogsTab() {
           <ScrollText />
           <h3>请求日志</h3>
           <div className="codex-api-service-head-actions">
-            <input
-              className="cb-api-base-url"
-              type="text"
-              placeholder="按模型筛选"
+            <select
+              className="cb-api-field"
               value={modelFilter}
               onChange={(e) => {
                 setModelFilter(e.target.value);
                 setPage(1);
               }}
-              style={{ width: 140 }}
-            />
+              style={{ padding: "6px 8px", minWidth:150, maxWidth:240 }}
+              >
+                <option value="">全部模型</option>
+                {modelOptions.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                  </option>
+                  ))}
+              </select>
             <select
               className="cb-api-field"
               value={successFilter}
