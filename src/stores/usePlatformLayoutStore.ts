@@ -614,7 +614,6 @@ function normalizePlatformGroups(
 ): PlatformLayoutGroup[] {
   const shouldRestoreDefaultTraeSuiteGroup = options.restoreDefaultTraeSuiteGroup === true;
   const shouldAttachCodexApiService = options.attachCodexApiServiceToCodexGroup === true;
-  const shouldAttachCodebuddyApiService = options.attachCodebuddyApiServiceToCodebuddyGroup === true;
   const source = Array.isArray(raw) ? raw : (fallbackToDefault ? defaultPlatformGroups() : []);
   const result: PlatformLayoutGroup[] = [];
   const usedPlatformIds = new Set<PlatformId>();
@@ -711,9 +710,9 @@ function normalizePlatformGroups(
     }
   }
 
-  // One-time upgrade: attach CodeBuddy API Service into the existing codebuddy-suite group.
-  // After migration, users can set it as group default or move it out; do not re-attach.
-  if (shouldAttachCodebuddyApiService && !usedPlatformIds.has('codebuddy_api_service')) {
+  // Always keep CodeBuddy API Service attached to the existing codebuddy-suite group.
+  // Do not auto-migrate it to a standalone platform — users can detach manually if needed.
+  if (!usedPlatformIds.has('codebuddy_api_service')) {
     const codebuddyGroup = result.find(
       (group) =>
         group.platformIds.includes('codebuddy')
