@@ -22,7 +22,6 @@ import (
 )
 
 type UsageReporter struct {
-<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/runtime/executor/helps/usage_helpers.go
 	provider        string
 	executorType    string
 	model           string
@@ -43,25 +42,7 @@ type UsageReporter struct {
 	ttftStart       time.Time
 	ttftSet         bool
 	once            sync.Once
-=======
-	provider     string
-	executorType string
-	model        string
-	alias        string
-	authID       string
-	authIndex    string
-	authType     string
-	apiKey       string
-	source       string
-	reasoning    string
-	serviceTier  string
-	requestedAt  time.Time
-	ttftMu       sync.RWMutex
-	ttft         time.Duration
-	ttftStart    time.Time
-	ttftSet      bool
-	once         sync.Once
-	visionSubagent bool
+	visionSubagent  bool
 }
 
 // Model returns the model label this reporter will publish.
@@ -78,7 +59,6 @@ func (r *UsageReporter) MarkVisionSubagent() {
 	if r != nil {
 		r.visionSubagent = true
 	}
->>>>>>> ca941912 (feat(codebuddy): track vision sub-agent requests end-to-end):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/runtime/executor/helps/usage_helpers.go
 }
 
 type usageExecutor interface {
@@ -319,7 +299,6 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		return usage.Record{Model: model, Detail: detail, Failed: failed, Fail: fail, Generate: usage.GenerateFlag(true)}
 	}
 	return usage.Record{
-<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/runtime/executor/helps/usage_helpers.go
 		Provider:            r.provider,
 		ExecutorType:        r.executorType,
 		Model:               model,
@@ -334,32 +313,13 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ServiceTier:         r.serviceTier,
 		ResponseServiceTier: strings.TrimSpace(detail.ResponseServiceTier),
 		Generate:            usage.GenerateFlag(r.generate),
+		VisionSubagent:      r.visionSubagent,
 		RequestedAt:         r.requestedAt,
 		Latency:             r.latency(),
 		TTFT:                r.ttftDuration(),
 		Failed:              failed,
 		Fail:                fail,
 		Detail:              detail,
-=======
-		Provider:        r.provider,
-		ExecutorType:    r.executorType,
-		Model:           model,
-		Alias:           r.alias,
-		Source:          r.source,
-		APIKey:          r.apiKey,
-		AuthID:          r.authID,
-		AuthIndex:       r.authIndex,
-		AuthType:        r.authType,
-		ReasoningEffort: r.reasoning,
-		ServiceTier:     r.serviceTier,
-		VisionSubagent:  r.visionSubagent,
-		RequestedAt:     r.requestedAt,
-		Latency:         r.latency(),
-		TTFT:            r.ttftDuration(),
-		Failed:          failed,
-		Fail:            fail,
-		Detail:          detail,
->>>>>>> ca941912 (feat(codebuddy): track vision sub-agent requests end-to-end):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/runtime/executor/helps/usage_helpers.go
 	}
 }
 
