@@ -10,7 +10,6 @@ import (
 type endpointKey struct{}
 type responseStatusKey struct{}
 type responseHeadersKey struct{}
-<<<<<<< HEAD:sidecars/cockpit-cliproxy/third_party/CLIProxyAPI/internal/logging/requestmeta.go
 type clientRequestMetadataKey struct{}
 
 // ClientRequestMetadata stores immutable downstream request metadata for asynchronous consumers.
@@ -19,9 +18,7 @@ type ClientRequestMetadata struct {
 	XForwardedFor string
 	UserAgent     string
 }
-=======
 type visionSubagentKey struct{}
->>>>>>> ca941912 (feat(codebuddy): track vision sub-agent requests end-to-end):sidecars/cockpit-cliproxy/cdk/CLIProxyAPI/internal/logging/requestmeta.go
 
 type responseStatusHolder struct {
 	status atomic.Int32
